@@ -158,7 +158,7 @@ def run_file_process(inventory, index, task, options, *, retry_smaller_chunk=Tru
     return dict(input=task['input'], status='failed', attempts=attempts)
 
 
-def run_inventory(path, workers, chunk_size=None):
+def run_inventory(path, workers, chunk_size=None, *, retained_lowdm=None, lowdm_repair=False):
     """Run the current task list, with bounded admission and per-file resume."""
     import fcntl
     import os
@@ -183,8 +183,16 @@ def run_inventory(path, workers, chunk_size=None):
     if not tasks or len({t['input'] for t in tasks}) != len(tasks) or len({t['output'] for t in tasks}) != len(tasks):
         raise ValueError('Missing or duplicate histogram tasks')
     options = dict(job.get('histogram_options', {}))
+    lowdm = (path.parent == ROOT/'stats/run3/lowdm_control_links' and path.stem in ('nominal','jme','nonjme')
+             and options.get('fixed_lowdm_membership') is True and options.get('modes') == ['lowdm'])
+    if retained_lowdm is not None and (not lowdm or retained_lowdm.inventory != path):
+        raise ValueError('Worker handover must use the identical low-dM inventory')
+    if lowdm_repair and not (lowdm and path.stem == 'jme' and retained_lowdm is not None):
+        raise ValueError('Recovery lane requires a live handover of this low-dM JME inventory')
     if chunk_size is not None:
         options['chunk_size'] = chunk_size
+    measured_nonjme = (lowdm and path.stem == 'nonjme' and
+                       options.get('shape_mode') == 'nominal_friend_nonjme' and options.get('dataset_primaries') is None)
     scoped = options.get('dataset_primaries') is not None
     selected_jme = (path == ROOT/'stats/run3/dataset_replay/top_pt/existing_jme_weights_nominal_pass.json')
     if (options.get('nominal_pass_only') is True) != selected_jme:
@@ -251,7 +259,21 @@ def run_inventory(path, workers, chunk_size=None):
         options.setdefault('chunk_size', 2000)
         if not _measurable(options):
             raise ValueError('Histogram chunk size must be a positive integer')
-        adaptive = HistogramAdmission(workers)
+        adaptive = (HistogramAdmission(workers, default_bytes=(5*GIB//2 if path.stem == 'nominal' else 3*GIB))
+                    if lowdm else HistogramAdmission(workers))
+        if measured_nonjme:
+            from TROTASR.workflows.histogram_resources import LowDMNonJMEAdmission
+            adaptive = LowDMNonJMEAdmission(workers, default_bytes=3*GIB)
+        if lowdm and path.stem == 'nominal' and workers > 72:
+            adaptive = HistogramAdmission(workers, default_bytes=7*GIB//4)
+        if lowdm_repair:
+            class RepairAdmission(HistogramAdmission):
+                def reservation(self, key):
+                    estimate = super().reservation(key)
+                    # Killed workers reached 11.62 GiB anonymous RSS. This is a
+                    # physical-memory booking (1.5x plus margin), not a process limit.
+                    return max(18*GIB, estimate) if key and key[0] == 'lowdm_repair' else estimate
+            adaptive = RepairAdmission(workers, default_bytes=3*GIB)
     sizes = [internal_path(ROOT / task['input']).stat().st_size for task in tasks]
     if scoped:
         mode = 'jme' if options.get('shape_mode') == 'cms_trota_jme' else 'nonjme'
@@ -283,7 +305,22 @@ def run_inventory(path, workers, chunk_size=None):
             results = resume_top_pt_results(path, job)
         old_rows = {}
         history = {}
-        retained = None
+        retained = retained_lowdm
+        if retained is not None:
+            ownership.callback(retained.close)
+            # The unchanged plan and these successful results belonged to the
+            # controller just handed over. Never repeat their file computations.
+            prior = read_json(state_path)
+            if prior.get('total') == len(tasks):
+                if lowdm_repair:
+                    history.update(prior.get('prior_failures', {}))
+                    history.update({k:v for k,v in prior['results'].items() if v.get('status') == 'failed'})
+                for i,t in enumerate(tasks):
+                    r=prior.get('results',{}).get(t['input'],{})
+                    if (i not in retained.rows and r.get('status') == 'complete' and r.get('input') == t['input']
+                            and r.get('output') == t['output'] and r.get('attempts')
+                            and r['attempts'][-1].get('exit_code') == 0 and internal_path(ROOT/t['output']).is_file()):
+                        results[t['input']]=r
         if (direct_nonjme or tt_jme) and state_path.is_file():
             previous_state = read_json(state_path)
             if previous_state.get('total') == len(tasks):
@@ -323,6 +360,15 @@ def run_inventory(path, workers, chunk_size=None):
             remaining = [i for i, task in enumerate(tasks) if task['input'] not in results
                          and (not retained or i not in retained.rows)]
             pending = deque(sorted(remaining, key=sizes.__getitem__, reverse=True))
+            repair = deque()
+            repair_indices = set()
+            if lowdm_repair:
+                from TROTASR.workflows.lowdm_links import recovery_front
+                repair_indices = {i for i,t in enumerate(tasks) if t['input'] in history}
+                repair = deque(i for i in pending if i in repair_indices)
+                pending = deque(i for i in pending if i not in repair_indices)
+                for i in repair_indices:
+                    buckets[i] = ('lowdm_repair', buckets[i])
             if direct_nonjme:
                 # Revalidate already published outputs through the normal worker
                 # path first, including the old controller's last in-flight files.
@@ -344,6 +390,12 @@ def run_inventory(path, workers, chunk_size=None):
                         sample = attempts[0].get('memory') or {}
                         if sample.get('output_built'):
                             adaptive.observe(buckets[i], sample.get('peak_rss_bytes'), sample.get('peak_vms_bytes'))
+            if measured_nonjme and retained:
+                # Price inherited workers only after seeding this exact inventory's
+                # completed-file RSS peaks. Their current anonymous RSS is credited in poll().
+                for i, row in retained.rows.items():
+                    if row.get('handoff_peak_rss_bytes'):
+                        row['booking'] = adaptive.retained_booking(buckets[i], row['handoff_peak_rss_bytes'])
             if tt_jme:
                 for i,t in enumerate(tasks):
                     old = history.get(t['input'])
@@ -353,7 +405,7 @@ def run_inventory(path, workers, chunk_size=None):
             total_events = sum(t['entries'] for t in tasks)
             total_bytes = sum(sizes)
             finalize_reuse = not pending and bool(reused_at_start)
-            while pending or active or finalize_reuse or (retained and retained.rows):
+            while pending or repair or active or finalize_reuse or (retained and retained.rows):
                 finalize_reuse = False
                 inherited = []
                 if retained:
@@ -366,18 +418,28 @@ def run_inventory(path, workers, chunk_size=None):
                         # Only the canonical worker can validate an adopted
                         # output; a PID disappearing cannot establish success.
                         if t['input'] not in results:
-                            pending.appendleft(i)
+                            (repair if i in repair_indices else pending).appendleft(i)
                 external, memory = resources(all_account=True, top_pt_pool=True) if (top_pt or rare_pool) else resources(all_account=True)
+                if retained_lowdm is not None and retained_lowdm.rows:
+                    from TROTASR.workflows.lowdm_links import adopted_slots
+                    external=max(0,external-adopted_slots(retained_lowdm))
                 disk_ok = shutil.disk_usage(ROOT).free >= 80*GIB
                 resident = histogram_residents(path, booked)
+                candidates = (recovery_front(repair, pending, tuple(booked) + tuple(retained.rows),
+                                              repair_indices, workers)
+                              if lowdm_repair else list(islice(pending, workers)))
                 grants = adaptive.admit(memory,
                     inherited + [(max(v, adaptive.reservation(buckets[i])), resident.get(i, 0)) for i, v in booked.items()],
-                    [buckets[i] for i in islice(pending, workers)], account_slots=119-external,
+                    [buckets[i] for i in candidates], account_slots=119-external,
                     now=time.monotonic(), dispatch_limit=(workers if direct_slots or tt_jme else 6) if disk_ok else 0)
-                for grant in grants:
-                    index = pending.popleft()
+                for index, grant in zip(candidates, grants):
+                    queue = repair if index in repair_indices else pending
+                    if queue.popleft() != index:
+                        raise RuntimeError('Histogram dispatch queue changed during admission')
                     booked[index] = grant
                     controls = dict(measure_memory=True)
+                    if index in repair_indices:
+                        controls['retry_smaller_chunk'] = False
                     if scoped:
                         controls.update(retry_smaller_chunk=False)
                         if not tt_jme:
@@ -412,12 +474,19 @@ def run_inventory(path, workers, chunk_size=None):
                         done_bytes += sizes[index]
                         done_events += task['entries']
                 failures = sum(r['status']=='failed' for r in results.values())
-                status = 'running' if pending or active or inherited else 'failed' if failures else 'complete'
+                status = 'running' if pending or repair or active or inherited else 'failed' if failures else 'complete'
                 progress = dict(execution_chunk_size=options['chunk_size'],
                     worker_ceiling=workers, admission_ceiling=adaptive.stage_ceiling,
                     complete_input_bytes=done_bytes,
                     total_input_bytes=total_bytes, complete_input_entries=done_events,
                     total_input_entries=total_events)
+                if lowdm:
+                    progress['retained_workers'] = len(inherited)
+                if lowdm_repair:
+                    progress.update(recovery_ceiling=8, recovery_pending=len(repair),
+                                    recovery_active=sum(i in repair_indices for i in booked),
+                                    reused_at_start=reused_at_start, prior_failures=history,
+                                    recovered_prior_failures=sum(results.get(k,{}).get('status')=='complete' for k in history))
                 if scoped:
                     progress.update(dataset_primaries=options['dataset_primaries'])
                     if not tt_jme:
@@ -438,8 +507,8 @@ def run_inventory(path, workers, chunk_size=None):
                                     account_worker_slots=max(0, 119-external))
                 write_json(state_path, dict(status=status, pid=os.getpid(), total=len(tasks),
                     complete=len(results)-failures, failed=failures, active=len(active)+len(inherited),
-                    pending=len(pending), results=results, updated=time.time(), **progress))
-                if (pending or inherited) and not active and not completed:
+                    pending=len(pending)+len(repair), results=results, updated=time.time(), **progress))
+                if (pending or repair or inherited) and not active and not completed:
                     time.sleep(5)
     return int(any(r['status']=='failed' for r in results.values()))
 
@@ -505,7 +574,9 @@ def main(default='highdm'):
     p.add_argument('--output', type=Path)
     p.add_argument('--mode', choices=('highdm', 'lowdm', 'both'), default=None)
     p.add_argument('--chunk-size', type=int)
-    p.add_argument('--shape-mode', choices=('cms_trota_jme', 'stored_trota_nonjme'))
+    p.add_argument('--shape-mode', choices=('cms_trota_jme', 'stored_trota_nonjme', 'nominal_friend_nonjme'))
+    p.add_argument('--fixed-lowdm-membership', action='store_true',
+                   help='Evaluate low-dM control-link variations only on each region\'s nominal MC passers')
     p.add_argument('--variations', nargs='+')
     p.add_argument('--highdm-llcr-only', action='store_true',
                    help='Produce only the canonical high-dM LLCR (no mTb cut)')
@@ -562,6 +633,8 @@ def main(default='highdm'):
     if args.inventory or args.output:
         from TROTASR.utils.selection_contract import require_current_llcr
         require_current_llcr(args.inventory, args.output)
+    if args.fixed_lowdm_membership and (not args.input or args.inventory or args.vr_mc or args.cutflow_config):
+        p.error('For inventory jobs set histogram_options.fixed_lowdm_membership in the task list')
     if args.dataset_primaries is not None and (
             args.inventory or args.vr_mc or args.cutflow_config or args.prepare_lhe_inventory
             or args.highdm_llcr_only or args.lhe_weights):
@@ -653,7 +726,8 @@ def main(default='highdm'):
     result = build(args.input, args.year, args.output, modes=modes, chunk_size=2000 if args.chunk_size is None else args.chunk_size,
                    lhe_weights=args.lhe_weights, use_trota_friend=args.trota_friend,
                    shape_mode=args.shape_mode, variations=args.variations or ('nominal',),
-                   highdm_llcr_only=args.highdm_llcr_only, dataset_primaries=args.dataset_primaries)
+                   highdm_llcr_only=args.highdm_llcr_only, dataset_primaries=args.dataset_primaries,
+                   fixed_lowdm_membership=args.fixed_lowdm_membership)
     print(result['status'], 'events=', result['audit']['events_read'], 'seconds=', round(result['seconds'], 2))
 
 

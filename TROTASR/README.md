@@ -305,76 +305,64 @@ are not covered by these friends.
 
 ## Datacard review
 
-Get the five signal cards, the CR-only card and their ROOT files from
-[`review_examples/`](review_examples/). The cards come from the six-era model.
-The ROOT files contain only the shapes these cards use. The signal regions
-use background-only Asimov data. Keep `datacards/` and `templates/` together.
+Download [the review examples](review_examples/). The December 2 bundle
+contains the six-era CR-only card, the T2tt (1200, 500) card and their ROOT
+inputs. Keep `datacards/` and `templates/` together. The CR-only card uses
+observed control data. The signal card keeps the signal regions blinded.
+The [systematics dictionary](input/systematics.yml) lists the nuisance names.
+
+[November reference cards](https://github.com/resisov/run3_stop/tree/53f98d85cf449474ea9ad4a9e686d9bf4d5d3944/TROTASR/review_examples)
+contain the additional T2bW and T2tb benchmarks from the earlier model.
 
 ### Build the workspaces
 
-Load Combine v10.5.1 in `CMSSW_14_1_0_pre4`. Run the commands below from
-`TROTASR/review_examples/` in your checkout. They use T2tt (1200, 500) for the
-signal workspace.
+Load Combine v10.5.1 in `CMSSW_14_1_0_pre4`. Start in
+`TROTASR/review_examples/`.
 
 ```bash
 ulimit -Ss 262144
-GRID="$PWD"
-OUT=$(mktemp -d "$PWD/nps-26-012.XXXXXX")
-MODEL=T2tt
-POINT=mStop1200_mLSP500
-SIG_WS="$OUT/ws_signal.root"
-
-cd "$GRID/datacards"
+OUT=$(mktemp -d)
+cd datacards
 text2workspace.py datacard_cronly.txt -m 120 --X-allow-no-signal \
   -o "$OUT/ws_cronly.root"
-text2workspace.py "datacard_${MODEL}_${POINT}.txt" -m 120 --verbose 0 \
-  -o "$SIG_WS"
+text2workspace.py datacard_T2tt_mStop1200_mLSP500.txt -m 120 \
+  -o "$OUT/ws_signal.root"
 cd "$OUT"
 ```
 
 ### CR-only fit
-
-Fit the observed CR data with the signal strength fixed to zero.
 
 ```bash
 combine -M FitDiagnostics ws_cronly.root -m 120 -n _cronly \
   --skipSBFit --robustFit 1 --rMin 0 --rMax 10 \
   --setParameters r=0 --freezeParameters r \
   --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 0.1 \
-  --cminFallbackAlgo Minuit2,Migrad,1:0.1
+  --cminFallbackAlgo Minuit2,Migrad,1:0.1 --forceRecreateNLL
 ```
 
-The output is `fitDiagnostics_cronly.root` (`fit_b`).
+### Expected impacts
 
-### Impacts
-
-Use the T2tt (1200, 500) workspace with a signal-plus-background Asimov
-dataset at r = 1 and fit r over [0, 20].
+Use signal-plus-background Asimov data at `r = 1`.
 
 ```bash
-combine -M MultiDimFit -d "$SIG_WS" -m 120 -n _initialFit_Test \
-  --algo singles --redefineSignalPOIs r --robustFit 1 --saveFitResult \
-  -t -1 --expectSignal 1 --setParameterRanges r=0,20 \
-  --cminDefaultMinimizerStrategy 0
-combineTool.py -M Impacts -d "$SIG_WS" -m 120 -n Test \
-  --redefineSignalPOIs r --allPars --doFits --parallel 1 \
-  --robustFit 1 --saveFitResult -t -1 --expectSignal 1 \
+combineTool.py -M Impacts -d ws_signal.root -m 120 -n Review --allPars \
+  --doInitialFit --robustFit 1 --saveFitResult -t -1 --expectSignal 1 \
   --setParameterRanges r=0,20 --cminDefaultMinimizerStrategy 0
-combineTool.py -M Impacts -d "$SIG_WS" -m 120 -n Test \
-  --redefineSignalPOIs r --allPars -o impacts_mStop1200_mLSP500.json
-plotImpacts.py -i impacts_mStop1200_mLSP500.json -o impacts_T2tt_1200_500
+combineTool.py -M Impacts -d ws_signal.root -m 120 -n Review --allPars \
+  --doFits --parallel 1 --robustFit 1 --saveFitResult -t -1 --expectSignal 1 \
+  --setParameterRanges r=0,20 --cminDefaultMinimizerStrategy 0
+combineTool.py -M Impacts -d ws_signal.root -m 120 -n Review --allPars -o impacts.json
+plotImpacts.py -i impacts.json -o impacts_T2tt_1200_500
 ```
 
-### Expected limits
-
-Run a blind expected limit for T2tt (1200, 500) with its accepted options.
+### Expected limit
 
 ```bash
-RMAX=20
-combine -M AsymptoticLimits "$SIG_WS" -m 120 --run blind -n "_$POINT" \
+combine -M AsymptoticLimits ws_signal.root -m 120 --run blind -n _T2tt_1200_500 \
   --cminDefaultMinimizerStrategy 0 --cminDefaultMinimizerTolerance 0.1 \
   --cminFallbackAlgo Minuit2,Migrad,1:0.1 --minosAlgo bisection --picky \
-  --rMax "$RMAX" --rRelAcc 0.0025 --rAbsAcc 0.00001 -v 2
+  --rMax 20 --rRelAcc 0.0025 --rAbsAcc 0.00001 -v 2
 ```
 
-The output ROOT tree `limit` contains the five expected quantiles.
+The `limit` tree contains the five expected quantiles. AN Fig. 108 shows the
+approved November 26 expected limits.

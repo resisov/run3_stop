@@ -58,6 +58,7 @@ def validate_fit(path, *, photon_gnn=False, both_nb=False):
         if result['fit_status'] != 0 or result['covariance_quality'] < 2 or not math.isfinite(result['edm']):
             raise ValueError('CR fit did not pass status 0 / covariance quality >= 2 / finite EDM: ' + str(result))
         if photon_gnn:
+            from TROTASR.utils.statistics_model import combine_name
             from TROTASR.workflows.cr_linked_workspace import GNN_BY_GROUP, PHOTON_GROUPS, RECOIL_BY_GROUP
             groups = PHOTON_GROUPS if both_nb else ("Nb1",)
             gnn = [name for nb in groups for name in GNN_BY_GROUP[nb]]
@@ -69,7 +70,7 @@ def validate_fit(path, *, photon_gnn=False, both_nb=False):
             if (floats.find('r') or (fixed and fixed.getVal() != 0)
                     or (r and (tree.GetEntry(0) <= 0 or r.GetValue() != 0))
                     or (not fixed and not r)
-                    or any(not floats.find(name) for name in gnn)
+                    or any(not (floats.find(combine_name(name)) or floats.find(name)) for name in gnn)
                     or any(floats.find(name) for name in recoil)):
                 raise ValueError('Fit must keep r=0 and float only the adopted low Photon GNN parametrization')
         return result
@@ -895,8 +896,73 @@ def recover_profile_pulls(manifest, output, workers, *, continuation=False, warm
             state.update(pid=None,finished=time.time());write_json(out/'state.json',state)
 
 
+def fit_direct_card(output, *, plot_only=False, strategy=0):
+    """Fit the converted direct card; never substitute the older linked workspace."""
+    from TROTASR.workflows.combine_limits import fit_stack_limit
+    fit_stack_limit()
+    if plot_only:
+        raise ValueError('Use the direct-card fit payload for these plots')
+    output.mkdir(exist_ok=True, parents=True)
+    templates=output.parent/'templates'
+    ws=templates/'datacard_cronly_fit.root'
+    receipt=CommandRunner(templates).receipt_path(templates/'datacard_cronly_fit.log')
+    conversion=read_json(receipt)
+    if conversion.get('exit_code')!=0 or str(ws.relative_to(ROOT)) not in conversion.get('products',{}):
+        raise ValueError('CR-only conversion did not produce this workspace')
+    with (output/'cronly.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        folder=(output/'strategy1') if strategy==1 else output
+        folder.mkdir(exist_ok=True)
+        fit=folder/'fitDiagnostics_cronly.root'
+        runner=CommandRunner(folder)
+        command=fit_command(ws)+['--forceRecreateNLL']
+        command[command.index('--cminDefaultMinimizerStrategy')+1]=str(strategy)
+        result=runner.run(command,folder,folder/'fit.log',[fit])
+        require_success(result)
+        quality=validate_fit(fit,photon_gnn=True,both_nb=True)
+        write_json(folder/'fit_state.json',dict(quality,status='complete',finished=time.time(),
+            fit=str(fit.relative_to(ROOT)),workspace=str(ws.relative_to(ROOT)),
+            command_receipt=str(runner.receipt_path(folder/'fit.log').relative_to(ROOT))))
+    return 0
+
+
+def recover_direct_covariance(output):
+    """Use the converged central solution, without freezing any fitted nuisance."""
+    import ROOT as rt
+    from TROTASR.workflows.combine_limits import fit_stack_limit
+    fit_stack_limit();rt.gSystem.Load('libHiggsAnalysisCombinedLimit')
+    first=read_json(output/'fit_state.json');ws=ROOT/first['workspace']
+    with (output/'cronly.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with rt.TFile.Open(str(ROOT/first['fit'])) as source:
+            fit=source.Get('fit_b')
+            params={p.GetName():p.getVal() for p in fit.floatParsFinal()}
+        # Use explicit common physical parameter bounds for initialization.
+        with rt.TFile.Open(str(ws)) as source:
+            w=source.Get('w')
+            params={n:a for n,a in params.items() if w.var(n) and w.var(n).getMin()<=a<=w.var(n).getMax()}
+        warm=next(covariance_commands(ws,params))
+        second=next((n,c) for n,c in recovery_commands(ws) if n=='strategy2')
+        for tag,cmd in (warm,second):
+            folder=output/tag;folder.mkdir(exist_ok=True)
+            runner=CommandRunner(folder);path=folder/'fitDiagnostics_cronly.root'
+            rec=runner.run(cmd+['--forceRecreateNLL'],folder,folder/'fit.log',[path])
+            if rec.get('exit_code')!=0:continue
+            try:quality=validate_fit(path,photon_gnn=True,both_nb=True)
+            except ValueError as err:
+                write_json(folder/'fit_quality.json',dict(status='not_selected',reason=str(err)))
+                continue
+            state=dict(quality,status='complete',finished=time.time(),fit=str(path.relative_to(ROOT)),
+                workspace=str(ws.relative_to(ROOT)),command_receipt=str(runner.receipt_path(folder/'fit.log').relative_to(ROOT)))
+            write_json(folder/'fit_state.json',state)
+            if quality['covariance_quality']==3:return 0
+    return 2
+
+
 def run(manifest, output, plot_only=False, ylim=6.0):
     """Reuse accepted products; exhaust applicable finite recovery on failure."""
+    if internal_path(output)==RUN3/'lowdm_control_links/cronly':
+        return fit_direct_card(internal_path(output),plot_only=plot_only)
     try:
         return _run_once(manifest, output, plot_only, ylim)
     except (CommandFailure, ValueError) as error:
@@ -948,6 +1014,7 @@ if __name__ == '__main__':
     p.add_argument('--output', type=Path, default=ROOT/'stats/run3/cronly')
     p.add_argument('--plot-only', action='store_true')
     p.add_argument('--refit-current', action='store_true')
+    p.add_argument('--direct-covariance', action='store_true', help='Re-evaluate the direct-card covariance, retaining all parameters')
     p.add_argument('--refit-initial-values', help='Explicit initial parameter values for the requested refit')
     p.add_argument('--pull-ylim', type=float, default=6.0)
     p.add_argument('--native-runtime', action='store_true', help=argparse.SUPPRESS)
@@ -974,6 +1041,12 @@ if __name__ == '__main__':
             raise ValueError('Unexpected source for the native CR-only workspace step')
         cronly_workspace_step(a.workspace_step, source, output, RUN3)
         raise SystemExit(0)
+    if a.direct_covariance:
+        if internal_path(a.output)!=RUN3/'lowdm_control_links/cronly' or a.refit_current or a.plot_only:
+            p.error('Use --direct-covariance only on the saved direct CR-only fit')
+        raise SystemExit(recover_direct_covariance(internal_path(a.output)))
     if a.refit_current:
+        if internal_path(a.output)==RUN3/'lowdm_control_links/cronly':
+            raise SystemExit(fit_direct_card(internal_path(a.output),strategy=1))
         raise SystemExit(refit_current(a.manifest, a.output, initial_values=a.refit_initial_values))
     raise SystemExit(run(a.manifest, a.output, a.plot_only, a.pull_ylim))

@@ -8,10 +8,11 @@ import numpy as np
 from .paths import analysis_era
 
 
-def select(a, resolved_by_identity, dy_mass_window=(71., 111.), topology_cache=None, year=2024):
+def select(a, resolved_by_identity, dy_mass_window=(71., 111.), topology_cache=None, year=2024, *, lowdm_links=False):
     from .event_selections import REGIONS, build_region_blocks, highdm_core, topology_buffers, topology_counts
 
-    blocks, audit = build_region_blocks(a, dy_mass_window=dy_mass_window, year=year)
+    blocks, audit = build_region_blocks(a, dy_mass_window=dy_mass_window, year=year,
+                                        **({'lowdm_links': True} if lowdm_links else {}))
     if topology_cache is None:
         prepared = topology_buffers(a)
     else:
@@ -19,7 +20,7 @@ def select(a, resolved_by_identity, dy_mass_window=(71., 111.), topology_cache=N
             raise ValueError('Topology cache belongs to another analysis era')
         topology_cache.validate(a, resolved_by_identity)
     output = {}
-    for region in REGIONS:
+    for region in (('SR', 'LLCR', 'QCDCR', 'GCR') if lowdm_links else REGIONS):
         if region in ('LLCR', 'QCDCR'):
             counts, sf_clean, caudit, baseline = shared_topology
         elif topology_cache is not None:
@@ -29,14 +30,14 @@ def select(a, resolved_by_identity, dy_mass_window=(71., 111.), topology_cache=N
         if region == 'SR':
             shared_topology = counts, sf_clean, caudit, baseline
         b = blocks[region]
-        core = highdm_core(a, blocks, region, dy_mass_window, year)
-        high = core & (counts.sum(axis=1) >= 1)
+        core = None if lowdm_links else highdm_core(a, blocks, region, dy_mass_window, year)
+        high = np.zeros(len(a), bool) if lowdm_links else core & (counts.sum(axis=1) >= 1)
         low = b.core & (b.nb >= 1) & (counts.sum(axis=1) == 0)
-        old_high = core & (baseline.sum(axis=1) >= 1)
+        old_high = high if lowdm_links else core & (baseline.sum(axis=1) >= 1)
         old_low = b.core & (b.nb >= 1) & (baseline.sum(axis=1) == 0)
         # Preserve high-dM SR preselection for overlap and cutflow audits.
-        search = high & ((np.isfinite(b.mtb) & (b.mtb >= 175.)) if region == 'SR' else True)
-        old_search = old_high & ((np.isfinite(b.mtb) & (b.mtb >= 175.)) if region == 'SR' else True)
+        search = high if lowdm_links else high & ((np.isfinite(b.mtb) & (b.mtb >= 175.)) if region == 'SR' else True)
+        old_search = old_high if lowdm_links else old_high & ((np.isfinite(b.mtb) & (b.mtb >= 175.)) if region == 'SR' else True)
         if np.any(high & low):
             raise ValueError("High/low overlap: " + region)
         output[region] = dict(high=high, high_search=search, low=low, counts=counts, block=b, sf_clean=sf_clean,

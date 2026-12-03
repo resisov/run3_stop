@@ -283,7 +283,23 @@ def restart_limits():
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser()
-    parser.add_argument('--restart-limits',action='store_true')
+    action=parser.add_mutually_exclusive_group()
+    action.add_argument('--restart-limits',action='store_true')
+    action.add_argument('--link-lowdm-workspace',type=Path,metavar='NATIVE',
+                        help='Construct the low-dM score-linked model from a native workspace; no fit')
+    parser.add_argument('--bounds-workspace',type=Path)
+    parser.add_argument('--linked-output',type=Path)
+    parser.add_argument('--score-histograms',type=Path,help='Six era directories of nominal SR MC score overlaps')
     args=parser.parse_args()
+    if args.link_lowdm_workspace:
+        if not args.bounds_workspace or not args.linked_output:
+            parser.error('The score link requires --bounds-workspace and --linked-output')
+        from TROTASR.workflows.cr_linked_workspace import build_lowdm_workspace
+        import json
+        print(json.dumps(build_lowdm_workspace(args.link_lowdm_workspace,args.bounds_workspace,
+                         args.linked_output,args.score_histograms),sort_keys=True))
+        raise SystemExit(0)
+    if args.bounds_workspace or args.linked_output or args.score_histograms:
+        parser.error('Use the workspace arguments only with --link-lowdm-workspace')
     if args.restart_limits:raise SystemExit(restart_limits())
     infer()

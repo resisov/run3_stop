@@ -162,7 +162,10 @@ def weight_only_friend_views(chunks, year, audit, support_mask=None):
         yield view, resolved, 'nominal'
 
 
-def nominal_pass_friend_chunks(chunks, year, audit):
+LOWDM_LINK_REGIONS = ('SR', 'LLCR', 'QCDCR', 'GCR')
+
+
+def nominal_pass_friend_chunks(chunks, year, audit, *, lowdm_links=False):
     """Feed shifted views only original rows accepted by the corrected nominal analysis.
 
     Read the aligned nominal tags, never infer them. The union spans both dM
@@ -184,15 +187,25 @@ def nominal_pass_friend_chunks(chunks, year, audit):
             audit['input_rows'] += len(source)
             central = anchored_endpoints(source, year, nominal_only=True)['nominal']
             view = varied_view(source, central, year=year)
-            eligible = np.flatnonzero(analysis_support(view[:], year=year))
+            if lowdm_links:
+                from .region_kinematics import build_region_blocks
+                blocks, _ = build_region_blocks(view[:], year=year, lowdm_links=True)
+                eligible = np.flatnonzero(np.logical_or.reduce([b.core & (b.nb >= 1) for b in blocks.values()]))
+            else:
+                eligible = np.flatnonzero(analysis_support(view[:], year=year))
             audit['pretopology_rows'] += len(eligible)
             if not len(eligible):
                 continue
             cand = friend.select_rows(block).select_rows(eligible)
             view = view[eligible]
-            selections, _ = select(view, cand, dy_mass_window=None, year=year)
+            selections, _ = select(view, cand, dy_mass_window=None, year=year,
+                                   **({'lowdm_links': True} if lowdm_links else {}))
             keep = np.zeros(len(view), dtype=bool)
             for region, sel in selections.items():
+                if lowdm_links:
+                    if region in LOWDM_LINK_REGIONS:
+                        keep |= sel['low']
+                    continue
                 passes = sel['high_search'] | sel['low']
                 if region in ('DY2E', 'DY2M'):
                     # Includes the existing mll>50 control measurement, not
@@ -204,6 +217,42 @@ def nominal_pass_friend_chunks(chunks, year, audit):
                 # Use the original corrected input, not the rebuilt nominal
                 # view, so shifted MET and jet corrections are applied once.
                 yield source[eligible[keep]], cand.select_rows(keep)
+
+
+def fixed_lowdm_masks(events, selections, nominal=None):
+    """Freeze membership per region, not the varied kinematics of its members."""
+    keys = tuple(np.asarray(events[name]) for name in ('file_id', 'entry'))
+    if nominal is None:
+        nominal = (tuple(k.copy() for k in keys),
+                   {r: (np.asarray(selections[r]['low'], bool).copy(),
+                        np.asarray(selections[r]['block'].nb).copy()) for r in LOWDM_LINK_REGIONS})
+    elif any(not np.array_equal(a, b) for a, b in zip(keys, nominal[0])):
+        raise ValueError('Endpoint rows differ from fixed nominal low-dM selection')
+    zero = np.zeros(len(keys[0]), dtype=bool)
+    output = {}
+    for r, sel in selections.items():
+        low, nb = nominal[1].get(r, (zero, sel['block'].nb))
+        # Nb=0 is outside the model, not a migration into the >=2b category.
+        # In-range migrations and varied momenta/scores remain available.
+        fill_nb = np.where(sel['block'].nb >= 1, sel['block'].nb, nb)
+        output[r] = dict(sel, fill_nb=fill_nb, high=zero, high_search=zero, baseline_high=zero,
+                         baseline_search=zero, low=low, baseline_low=low)
+    return output, nominal
+
+
+def selected_nonjme_views(chunks, year, audit, endpoints):
+    """Apply object deltas to corrected central friends of nominal passers only."""
+    from .corrections import nonjme_event_views
+    shifts = tuple(e for e in endpoints if e != 'nominal')
+    for raw, candidates in chunks:
+        central = varied_view(raw, anchored_endpoints(raw, year, nominal_only=True)['nominal'], year=year)
+        if shifts:
+            for view, resolved, label in nonjme_event_views((central,), year, candidates, audit, shifts):
+                # select() updates veto-lepton fields; do not let a consumer
+                # modify the unvaried source before computing the next shift.
+                yield view[:], resolved, label
+        else:
+            yield central, candidates, 'nominal'
 
 
 def _friend_event_views(chunks, year, models, audit, candidate_budget, support_only, nominal_only, support_mask):

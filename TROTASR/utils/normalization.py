@@ -164,6 +164,24 @@ def dataset_label(meta: dict[str, Any], dataset_id: int) -> tuple[str, str, bool
     return dataset, process, is_data, is_signal
 
 
+def selected_background_norm(norm, metadata):
+    """Map skim IDs to their original physical-dataset normalization, never to skim sumw."""
+    factors = dict(norm['dataset_factors'])
+    for ident, record in metadata['datasets'].items():
+        name = record['physical_dataset']
+        matches = [v for v in norm['dataset_factors'].values()
+                   if v.get('physical_dataset') == name and v.get('process') == record['process']
+                   and not v.get('is_signal') and not v.get('is_data')]
+        if not matches: raise ValueError('Missing accepted normalization for '+name)
+        basis = {(v['normalization_factor'],v['physical_dataset_sumw'],v['xsec_pb']) for v in matches}
+        if len(basis)!=1 or any(value is None or not math.isfinite(float(value)) for value in next(iter(basis))):
+            raise ValueError('Inconsistent original normalization across splits: '+name)
+        if str(ident) in factors and factors[str(ident)].get('physical_dataset')!=name:
+            raise ValueError('Dataset ID collision for '+name)
+        factors[str(ident)]=dict(matches[0],dataset=record['dataset'],dataset_id=str(ident))
+    return dict(norm,dataset_factors=factors)
+
+
 def norm_vector(
     norm: dict[str, Any],
     chunk: dict[str, Any],

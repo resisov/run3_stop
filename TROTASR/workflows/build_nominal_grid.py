@@ -21,6 +21,7 @@ if __package__ in (None, ''):
     from _bootstrap import bootstrap
     bootstrap()
 from TROTASR.utils.paths import ROOT, internal_path
+from TROTASR.utils.statistics_model import combine_name
 from TROTASR.utils.selection_contract import require_current_llcr, RETIRED_LLCR_MESSAGE
 from TROTASR.utils.io import read_json, write_json, without_provenance_fields
 from TROTASR.utils.statistical_templates import (assemble, aggregate, card_text as native_card_text, template_name,
@@ -258,7 +259,7 @@ def correlated_luminosity_rows(channels, data, cr_only, model):
             active=[v for v in values if v!='-']
             if len(active)>1: raise ValueError('A likelihood column belongs to multiple eras')
             combined.append(active[0] if active else '-')
-        if any(v!='-' for v in combined): rows.append(name+' lnN '+' '.join(combined))
+        if any(v!='-' for v in combined): rows.append(combine_name(name)+' lnN '+' '.join(combined))
     return rows
 
 
@@ -642,7 +643,7 @@ def put_signals(files, channels, signals, object_name):
         put(object_name, record['nominal'])
         for name, pair in record['variations'].items():
             for direction, suffix in (('up', 'Up'), ('down', 'Down')):
-                put(object_name + '_' + name + suffix, pair[direction])
+                put(object_name + '_' + combine_name(name) + suffix, pair[direction])
 
 
 def minimal_template_inventory(channels, points, caches, sources, background):
@@ -655,7 +656,7 @@ def minimal_template_inventory(channels, points, caches, sources, background):
             if c not in selected:
                 continue
             names.add(c+'/'+process)
-            names.update(c+'/'+process+'_'+n+suffix for n in row['variations'] for suffix in ('Up','Down'))
+            names.update(c+'/'+process+'_'+combine_name(n)+suffix for n in row['variations'] for suffix in ('Up','Down'))
         background_count = len(names)
         for c, bins in selected.items():
             if not c.startswith('SR_'):
@@ -669,7 +670,7 @@ def minimal_template_inventory(channels, points, caches, sources, background):
                 row = caches[year]['signals'][point['model']][point['mass']][regime]
                 name = c+'/signal_'+point['model']+'_'+point['mass']
                 names.add(name)
-                names.update(name+'_'+n+suffix for n in row['variations'] for suffix in ('Up','Down'))
+                names.update(name+'_'+combine_name(n)+suffix for n in row['variations'] for suffix in ('Up','Down'))
         inventory[filename] = dict(names=sorted(names), channels=sorted(selected),
             background_and_observation_objects=background_count, signal_objects=len(names)-background_count)
     return inventory
@@ -1780,15 +1781,66 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', type=Path, default=ROOT/'jsons/analysis.json')
     p.add_argument('--output', type=Path, default=ROOT/'stats/run3/grid')
+    p.add_argument('--review-input', type=Path, metavar='DIRECTORY',
+                   help='Publish the completed grid, linked reference workspaces and NPS systematics dictionary')
     p.add_argument('--validate-only', action='store_true')
+    p.add_argument('--release-benchmark',action='store_true',help='Publish the already stock-converted current impact point')
+    p.add_argument('--collect-score-cards',action='store_true',help='Collect existing stock conversions without converting again')
     p.add_argument('--replace-signals', action='store_true',
         help='Publish nominal replacement signals to the isolated current new_signal grid')
     p.add_argument('--preserve-unsupported-templates', action='store_true',
         help='Preserve genuine zero-support nominal/endpoint TH1s and report fit incompatibility; never mark them fit-ready')
     p.add_argument('--native-runtime', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--lowdm-score-templates', action='store_true',
+                   help='Write the six low-dM score-sliced template ROOTs only; no workspaces or fits')
+    p.add_argument('--convert-lowdm-benchmark', action='store_true', help='Convert the direct score-linked T2tt benchmark with stock Combine')
+    p.add_argument('--finish-lowdm-fit-cards', action='store_true',
+                   help='Bind native photon transfers and null endpoints in the two standard fit cards')
+    p.add_argument('--lowdm-direct-rates', action='store_true',
+                   help='Write the direct shared LL/QCD score templates and cards; do not publish or fit')
     p.add_argument('--card-workers', type=int, choices=range(1,33), default=1,
         help='Canonical-runtime fork workers for unfinished cards (default: 1)')
     a = p.parse_args()
+    if a.convert_lowdm_benchmark:
+        from TROTASR.workflows.diagnostic_common import CommandRunner,require_success
+        from TROTASR.workflows.combine_limits import runtime
+        d=ROOT/'stats/run3/lowdm_control_links/templates'
+        card=d/'datacard_T2tt_mStop1200_mLSP500_fit.txt'
+        target=card.with_suffix('.root')
+        require_success(CommandRunner(d).run(['text2workspace.py',card,'-m','120','-o',target],
+            d,d/'benchmark_parent_workspace.log',[target],env=runtime(d)))
+        raise SystemExit(0)
+    if a.finish_lowdm_fit_cards:
+        from TROTASR.utils.lowdm_fit_templates import build
+        build()
+        raise SystemExit(0)
+    if a.lowdm_direct_rates:
+        from TROTASR.utils.lowdm_direct_rates import build as direct_rates
+        built=direct_rates()
+        print('LL/QCD direct rates:',built['free_ll_qcd_rates'],built['cards'],flush=True)
+        raise SystemExit(0)
+    if a.lowdm_score_templates:
+        from TROTASR.utils.lowdm_score_templates import build as write_score_templates
+        built=write_score_templates()
+        print('low-dM template ROOTs:',len(built['eras']),flush=True)
+        raise SystemExit(0)
+    if a.release_benchmark or a.collect_score_cards:
+        if (not a.review_input or internal_path(a.review_input)!=ROOT/'stats/run3/top_pt/review'
+                or (a.release_benchmark and a.collect_score_cards) or a.validate_only):p.error('Select one review publication step')
+        from TROTASR.utils.score_datacard import publish_benchmark,complete_review
+        dest=internal_path(a.review_input)
+        if a.release_benchmark:print(publish_benchmark(dest),flush=True)
+        elif not (dest/'score_cards.json').is_file():print(complete_review(dest,dest/'.score-card-build'),flush=True)
+        raise SystemExit(0)
+    if a.review_input:
+        if internal_path(a.review_input)==ROOT/'stats/run3/top_pt/review':
+            from TROTASR.utils.score_datacard import publish_score_cards
+            publish_score_cards(internal_path(a.review_input),prepare_only=a.validate_only)
+            raise SystemExit(0)
+        from TROTASR.utils.nps_datacards import publish_review_inputs
+        report = publish_review_inputs(a.output, a.review_input)
+        print(f"Published {report['signal_cards']} signal cards and one CR card in {a.review_input}")
+        raise SystemExit(0)
     require_current_llcr(a.output)
     if a.replace_signals:
         allowed_outputs = (ROOT/'stats/run3/grid', ROOT/'stats/run3/new_signal/grid')

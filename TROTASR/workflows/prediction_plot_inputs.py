@@ -290,8 +290,32 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
     result, output = internal_path(result), internal_path(output)
     expected = {name: n for name, n in CHANNEL_BINS.items() if not name.startswith('SR_')}
     baseline = ROOT/'stats/run3'
-    selected = result.name == 'cronly' and baseline in result.parent.parents
-    if selected:
+    link_test = result.parent == baseline/'lowdm_control_links' and result.name in (
+        'cronly_nominal_test','cronly_systematic_test')
+    direct_root=baseline/'lowdm_control_links/cronly'
+    direct=result in (direct_root,direct_root/'strategy1',direct_root/'warm_precision8',direct_root/'strategy2')
+    selected = not direct and result.name == 'cronly' and baseline in result.parent.parents
+    if direct:
+        if refit or output!=result/'plots':
+            raise ValueError('Use the chosen direct fit and its own plots directory')
+        published=read_json(result/'fit_state.json')
+        receipt=read_json(ROOT/published['command_receipt'])
+        if published['status']!='complete' or receipt['exit_code']!=0 or published['fit_status']!=0:
+            raise ValueError('Require the completed direct observed CR fit')
+        card=direct_root.parent/'templates/datacard_cronly_fit.txt'
+        observed=_cr_observation_shapes(card,expected)
+    elif link_test:
+        from TROTASR.utils.lowdm_control_links import REVISION
+        if refit or output != result/'plots':
+            raise ValueError('Use the score-link test fit and its own plot directory')
+        published = read_json(result/'state.json')
+        if (published.get('model_revision') != REVISION or published.get('status') != 'complete'
+                or published.get('fitted_relative_shapes') != 24 or published.get('exit_code') != 0
+                or published.get('sr_included') is not False):
+            raise ValueError('A completed new 24-coefficient CR-only fit is required')
+        card = internal_path(published['source_card'])
+        observed = _cr_observation_shapes(card, expected)
+    elif selected:
         if refit or (write and result.parent/'plots' not in output.parents):
             raise ValueError('A separate completed CR model uses its own plots, without a refit')
         with (result/'controller.lock').open('rb') as lock:
@@ -338,7 +362,7 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
             elif write:
                 write_json(cached, payload)
             return payload
-    if not selected:
+    if not (selected or link_test or direct):
         card = result.parent/'grid/datacards/datacard_cronly.txt'
     if refit:
         if products is None or output == result.parent/'plots/cronly':
@@ -362,6 +386,9 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                 or tuple(prefit_source.get('years', ())) != ERAS):
             raise ValueError('Missing approved prefit projection')
         sources = (('workspace',workspace),('fit',fit_path),('prefit',products['projection']))
+    elif direct:
+        workspace=internal_path(ROOT/published['workspace']);fit_path=internal_path(ROOT/published['fit'])
+        sources=(('workspace',workspace),('fit',fit_path),('card',card))
     else:
         if (published.get('kind') != 'cronly' or published.get('complete') is not True
                 or published.get('sr_observed_data_used') is not False
@@ -377,16 +404,21 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
         if (saved.get('schema') == 'trotasr_cronly_prefit_postfit_v1'
                 and saved.get('sr_observations_included') is False
                 and tuple(saved.get('years', ())) == ERAS
-                and bool('clipped_parameter_values' in saved) == bool(refit or selected)
+                and bool('clipped_parameter_values' in saved) == bool(refit or selected or link_test or direct)
+                and (not direct or saved.get('fit_source')==published)
+                and (not link_test or saved.get('fit_source') == published)
                 and (not selected or (saved.get('fit_source') == published
                                      and saved.get('projection')
                                      == 'native CMSHistErrorPropagator and CMSHistFuncWrapper with the adopted Photon CR GNN terms'))):
             return saved
         raise ValueError('Cached CR projection has incompatible schema, years or fit mode')
     import ROOT as root
+    if direct:
+        from TROTASR.workflows.combine_limits import fit_stack_limit
+        fit_stack_limit();root.gSystem.Load('libHiggsAnalysisCombinedLimit')
     started = time.time()
     with ExitStack() as stack:
-        owner = stack.enter_context((result/'controller.lock').open('rb'))
+        owner = stack.enter_context(((ROOT/published['command_receipt']).with_suffix('.lock') if direct else result/'controller.lock').open('rb'))
         fcntl.flock(owner,fcntl.LOCK_SH|fcntl.LOCK_NB)
         if selected and completed_cr_fit_inputs(result.parent) != (card, native, published):
             raise ValueError('Registered CR fit changed while preparing the projection')
@@ -394,7 +426,7 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
             output.mkdir(parents=True,exist_ok=True)
             lock = stack.enter_context((output/'plot.lock').open('a'))
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        data_paths = (tuple(sorted({p for p,_ in observed.values()})) if selected
+        data_paths = (tuple(sorted({p for p,_ in observed.values()})) if selected or link_test or direct
                       else (card.parent/'era_merged_data_obs.root',))
         root_paths = (workspace,fit_path) if refit else (workspace,fit_path,*data_paths)
         files = [root.TFile.Open(str(p),'READ') for p in root_paths]
@@ -410,6 +442,8 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                 raise ValueError('Expected a saved B-only fit with r fixed to zero')
             fit_quality = dict(status=int(fit.status()),covariance_quality=int(fit.covQual()),
                                edm=float(fit.edm()),global_covariance_accepted=False)
+            if direct:
+                fit_quality.update(process_exit_code=receipt['exit_code'],source_fit=published['fit'],source_receipt=published['command_receipt'])
             if selected:
                 keys = [('fit_status', 'status'), ('covariance_quality', 'covariance_quality'), ('edm', 'edm')]
                 if any(fit_quality[v] != published[k] for k,v in keys):
@@ -431,19 +465,57 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                 raise ValueError('Only the six observed CR channels may be projected')
             x = w.var('CMS_th1x')
             modified_channel = 'GCR_lowdm_c1'
-            linked = refit or selected
+            linked = refit or selected or link_test or direct
             modified, delta_terms = None, []
-            if linked:
+            link_pdfs, group_deltas = {}, {}
+            if link_test:
+                from TROTASR.utils.lowdm_control_links import CR_PROCESSES, GROUPS
+                if str(w.obj('lowdm_score_revision').getVal()) != REVISION:
+                    raise ValueError('Wrong fitted low-dM workspace')
+                for region, families in CR_PROCESSES.items():
+                    ch = region + '_lowdm_c1'
+                    branch = w.obj('ModelConfig_bonly').GetPdf().getPdf(ch)
+                    terms = ([branch] if branch.InheritsFrom('RooRealSumPdf')
+                             else list(branch.pdfList()))
+                    fitted = [p for p in terms if p.InheritsFrom('RooRealSumPdf')
+                              and p.GetName() in ('ldlink_pdf_'+ch, 'ldlink_pdf_'+ch+'_bonly')]
+                    if len(fitted) != 1:
+                        raise ValueError('No unique linked B-only CR prediction: '+ch)
+                    pdf = fitted[0]
+                    link_pdfs[ch] = pdf
+                    for ni,nb in enumerate(GROUPS):
+                        for j in range(5):
+                            k = ni*5+j
+                            weight = (w.function(f'ldlink_{region.lower()}_{nb.lower()}_logshape{j}_weight')
+                                      if j else w.arg('ldlink_one'))
+                            for e in ERAS:
+                                norm = w.function(f'ldlink_{e}_{nb}_{region}_crnorm')
+                                for fam in families:
+                                    pnames = ([f'{fam}_{nb}_u{u}_{e}' for u in range(5)]
+                                              if fam=='PhotonJet' else [f'{fam}_{nb}_{e}'])
+                                    for name in pnames:
+                                        y = w.function(f'ldlink_{ch}_{name}_b{k}_yield')
+                                        if not (weight and norm and y):
+                                            raise ValueError('Missing fitted component: '+name)
+                                        group_deltas.setdefault((ch,k),[]).append((DISPLAY[fam],y,weight,norm))
+                if (fit_quality['status'] != published['fit_status']
+                        or fit_quality['covariance_quality'] != published['covariance_quality']
+                        or fit_quality['edm'] != published['edm']):
+                    raise ValueError('Fit quality differs from the test receipt')
+                fit_quality.update(source_fit=str(fit_path.relative_to(ROOT)), source_receipt=str(
+                    (result/'state.json').relative_to(ROOT)),process_exit_code=published['exit_code'])
+            elif linked and not direct:
                 from TROTASR.workflows.cr_linked_workspace import (
                     GNN_BY_GROUP, PHOTON_GROUPS, RECOIL_BY_GROUP, TOP_PT_CRONLY_REVISION, _photon_pdf,
                 )
+                from TROTASR.utils.statistics_model import combine_name
                 modified = _photon_pdf(w)
                 groups = PHOTON_GROUPS if modified.funcList().getSize() == 11 else ("Nb1",)
                 if selected:
                     both_nb = published.get('model_revision') == TOP_PT_CRONLY_REVISION
                     floats = fit.floatParsFinal()
                     if (both_nb != (groups == PHOTON_GROUPS)
-                            or any(not floats.find(n) for nb in groups for n in GNN_BY_GROUP[nb])
+                            or any(not (floats.find(combine_name(n)) or floats.find(n)) for nb in groups for n in GNN_BY_GROUP[nb])
                             or any(floats.find(n) for nb in groups for n in RECOIL_BY_GROUP[nb])):
                         raise ValueError('The selected fit did not preserve the adopted Photon CR GNN model')
                 delta_terms = list(zip(list(modified.funcList())[1:], list(modified.coefList())[1:]))
@@ -466,7 +538,7 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                         raise ValueError('Changed approved CR observation bins')
                     records[channel] = {key:row[key] for key in ('labels','data','prefit')}
                 else:
-                    data_path, key = observed[channel] if selected else (data_paths[0], channel+'/data_obs')
+                    data_path, key = observed[channel] if selected or link_test or direct else (data_paths[0], channel+'/data_obs')
                     data = data_files[data_path].Get(key)
                     if not data or int(data.GetNbinsX()) != n:
                         raise ValueError('Changed approved CR observation bins')
@@ -480,7 +552,8 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
             def totals():
                 values = []
                 for channel in channels:
-                    prop = modified if linked and channel == modified_channel else components[channel][0]
+                    prop = link_pdfs.get(channel,components[channel][0]) if link_test else (
+                        modified if modified and channel == modified_channel else components[channel][0])
                     for i in range(CHANNEL_BINS[channel]):
                         x.setVal(i+.5);values.append(float(prop.getVal()))
                 return np.asarray(values)
@@ -496,7 +569,10 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                         x.setVal(i+.5)
                         for wrapper,coef,label in zip(wrappers,coefs,labels):
                             groups[DISPLAY[label.split('_',1)[0]]][i] += float(wrapper.getVal()*coef.getVal())
-                        if linked and channel == modified_channel:
+                        if link_test:
+                            for fam,y,weight,norm in group_deltas.get((channel,i),()):
+                                groups[fam][i] += y.getVal()*(weight.getVal()/norm.getVal()-1.)
+                        elif linked and channel == modified_channel:
                             groups[DISPLAY['PhotonJet']][i] += sum(f.getVal()*c.getVal() for f,c in delta_terms)
                     if not np.allclose(sum(groups.values()),total[slices[channel]],rtol=2e-9,atol=1e-6):
                         raise ValueError('CR process wrappers do not sum to the native total')
@@ -558,7 +634,7 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                     records[channel]['prefit']['background_unc'] = prefit_error[slices[channel]].tolist()
                 records[channel]['postfit']['background_unc'] = postfit_error[slices[channel]].tolist()
             payload = dict(schema='trotasr_cronly_prefit_postfit_v1',status='complete',
-                dataset=published['dataset'],canonical_model='era_merged',years=list(ERAS),
+                dataset='observed CR-only B-only r0' if direct else published['dataset'],canonical_model='era_merged',years=list(ERAS),
                 sr_observations_included=False,channels=records,input_identity=identity,
                 fit=fit_quality,extracted=time.time(),fit_recalculated=False,
                 uncertainty_method=dict(
@@ -568,11 +644,22 @@ def export_cronly_fit(result, output, *, refit=None, write=True):
                 projection='native CMSHistErrorPropagator and CMSHistFuncWrapper',
                 projection_seconds=time.time()-started)
             if linked:
-                payload['projection'] += ' with the adopted Photon CR GNN terms'
+                payload['projection'] += (' with LLCR, QCDCR and GCR score links' if link_test else
+                                          ' with the adopted Photon CR GNN terms')
                 payload['uncertainty_method']['postfit'] += '; workspace-bound projection'
                 payload['clipped_parameter_values'] = clipped
             if refit:
                 payload['uncertainty_method']['prefit'] = 'reused approved prefit, same model'
+            if link_test:
+                from TROTASR.workflows.cr_linked_workspace import _cr_observations
+                if _cr_observations(w) != {k:v['data'] for k,v in records.items()}:
+                    raise ValueError('Plotted observations differ from the score-linked workspace')
+                payload['fit_source'] = published
+                payload['cr_bins_per_nb'] = {ch:len(row['data'])//2 for ch,row in records.items()}
+            if direct:
+                payload['fit_source']=published
+                payload['projection']='native direct-card CR totals and process wrappers'
+                payload['cr_bins_per_nb']={ch:len(row['data'])//2 for ch,row in records.items()}
             if selected:
                 payload['fit_source'] = published
                 if current_tt:

@@ -33,6 +33,21 @@ FIT_ROOT_LOCK = threading.Lock()
 PROFILE_ROOT_LOCK = threading.Lock()
 PROFILE_TARGET = .5
 PROFILE_NLL_TOL = .002
+LINKED_IMPACTS = ROOT/'stats/run3/lowdm_control_links/impacts'
+
+
+def current_benchmark_workspace(output, runner, *, read_only=False):
+    """Use only the stock conversion of this benchmark's positive-parent text card."""
+    directory=output.parent/'templates'
+    card=directory/'datacard_T2tt_mStop1200_mLSP500_fit.txt'
+    target=card.with_suffix('.root')
+    receipt=CommandRunner(directory).receipt_path(directory/'benchmark_parent_workspace.log')
+    result=read_json(receipt)
+    if (result.get('status')!='complete' or result.get('exit_code')!=0
+            or str(target.relative_to(ROOT)) not in result.get('products',{})
+            or str(card) not in result.get('command',[]) or not target.is_file()):
+        raise ValueError('No successful stock conversion for the direct T2tt benchmark')
+    return card,target,dict(state=str(receipt.relative_to(ROOT)),workspace=str(target.relative_to(ROOT)))
 
 
 def benchmark_labels(model, mass):
@@ -198,6 +213,12 @@ def run(manifest, output, workers=40, plot_only=False, model='T2tt', mass='mStop
     output=internal_path(output)
     manifest=internal_path(manifest)
     run_root=ROOT/'stats/run3'
+    if output==LINKED_IMPACTS:
+        revision='lowdm_direct_ll_qcd_native_photon_v1'
+        if (manifest!=run_root/'top_pt/grid/manifest.json' or (model,mass)!=('T2tt','mStop1200_mLSP500')
+                or workspace_state is not None or not 1<=workers<=40):
+            raise ValueError('Use the six-era current benchmark with its own SR+CR workspace')
+        return run_with_recovery(manifest,output,workers,plot_only,model,mass,None,revision)
     new_root=run_root/NEW_SIGNAL_PRODUCTS
     product_root=run3_grid_products(manifest, run_root) or run_root
     generation=product_root!=run_root
@@ -273,6 +294,12 @@ def _run(manifest, output, workers=40, plot_only=False, model='T2tt', mass='mSto
     output.mkdir(parents=True, exist_ok=True)
     with (output / 'impact.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if output==LINKED_IMPACTS:
+            card,reused,options['reused_workspace']=current_benchmark_workspace(output,CommandRunner(output),read_only=plot_only)
+            origins=dict(origins,base_grid_card=origins['card'],card=str(card.relative_to(ROOT)),
+                         cr_inputs=str((output.parent/'templates/datacard_cronly_fit.txt').relative_to(ROOT)),
+                         sr_replay=options['reused_workspace']['state'],
+                         input_check_scope='six-era low-dM SR+CR score links, unchanged high-dM and nominal signal')
         if plot_only:
             contract=read_json(output/'contract.json')
             from TROTASR.workflows.diagnostic_common import contract_options
@@ -1682,8 +1709,16 @@ if __name__ == '__main__':
     p.add_argument('--plot-only', action='store_true')
     p.add_argument('--released-parameter', help='Recover one unresolved Sgamma nuisance')
     p.add_argument('--native-runtime', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--prepare-linked-inputs', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     require_current_llcr(a.manifest, a.output, a.workspace_state)
+    if a.prepare_linked_inputs:
+        if internal_path(a.output)!=LINKED_IMPACTS or (a.model,a.mass)!=('T2tt','mStop1200_mLSP500'):
+            p.error('current benchmark required')
+        import ROOT as root
+        from TROTASR.utils.lowdm_cr_card import make_card
+        make_card(root,LINKED_IMPACTS/'benchmark',benchmark=True)
+        raise SystemExit(0)
     if a.released_parameter:
         if a.plot_only:
             p.error('--released-parameter runs a profile')

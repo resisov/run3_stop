@@ -296,7 +296,7 @@ def corrected_central_chunks(chunks, year, audit):
         yield ak.Array(columns)
 
 
-def nonjme_event_views(chunks, year, resolved, audit, endpoints=NONJME_ENDPOINTS):
+def nonjme_event_views(chunks, year, resolved, audit, endpoints=NONJME_ENDPOINTS, *, deltas_only=False):
     """Frozen retained-event delta method; no TROTA inference or ROOT writing.
 
     Unaffected rows retain every stored value, including original precision.
@@ -306,7 +306,8 @@ def nonjme_event_views(chunks, year, resolved, audit, endpoints=NONJME_ENDPOINTS
     if not endpoints or len(set(endpoints)) != len(endpoints) or set(endpoints)-set(NONJME_ENDPOINTS):
         raise ValueError('Unknown or duplicate non-JME endpoint')
     for original in chunks:
-        yield original, resolved, 'nominal'
+        if not deltas_only:
+            yield original, resolved, 'nominal'
         if np.any(np.asarray(original['is_data'], bool)):
             if not np.all(np.asarray(original['is_data'], bool)):
                 raise ValueError('Mixed data and MC chunk')
@@ -349,6 +350,16 @@ def nonjme_event_views(chunks, year, resolved, audit, endpoints=NONJME_ENDPOINTS
                 y = chunk['met']*np.sin(chunk['met_phi'])-ak.sum(delta*np.sin(angle), axis=1)
                 affected = np.asarray(ak.any(delta != 0, axis=1))
             record['affected_events'] += int(np.sum(affected))
+            if deltas_only:
+                # Same delta, mask and storage convention as the dense view.
+                # Keep only the few changed input columns, not 16 event tables.
+                overrides = {k:v for k,v in out.items() if v is not chunk[k]}
+                if np.any(affected):
+                    overrides['met'], overrides['met_phi'] = np.hypot(x,y), np.arctan2(y,x)
+                    overrides['puppi_met_corrected'] = overrides['met']
+                    overrides['puppi_met_corrected_phi'] = overrides['met_phi']
+                yield overrides, affected, endpoint
+                continue
             if not np.any(affected):
                 yield original, resolved, endpoint
                 continue

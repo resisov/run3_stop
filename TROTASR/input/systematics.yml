@@ -1,0 +1,90 @@
+# Common names follow cms-analysis/general/systematics, systematics_master.yml.
+'CMS_btag_fixedWP_(bc|light)_correlated':
+  class: btag
+'CMS_btag_fixedWP_(bc|light)_uncorrelated_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: btag
+'CMS_pileup_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: pileup
+CMS_res_e_13p6TeV: {class: electron_resolution}
+CMS_res_g_13p6TeV: {class: photon_resolution}
+CMS_res_j_13p6TeV: {class: jet_energy_resolution}
+CMS_scale_e_13p6TeV: {class: electron_energy_scale}
+CMS_scale_g_13p6TeV: {class: photon_energy_scale}
+CMS_scale_m_13p6TeV: {class: muon_energy_scale}
+CMS_scale_t_13p6TeV: {class: tau_energy_scale}
+'CMS_eff_e_reco_(2022|2022EE|2023|2023BPix)': {class: electron_efficiency}
+'CMS_eff_g_CSEV_(2022|2022EE|2023|2023BPix)': {class: photon_efficiency}
+
+# The release retains the correlation basis of the six-era fit.
+lumi_1:
+  class: custom
+  description: LUM POG Run 3 revision 39 first luminosity component, shared by 2022, 2023 and 2024 with the loadings in analysis.json.
+lumi_2:
+  class: custom
+  description: LUM POG Run 3 revision 39 second luminosity component, shared by 2023 and 2024 with the loadings in analysis.json.
+lumi_3:
+  class: custom
+  description: LUM POG Run 3 revision 39 third luminosity component, affecting 2024.
+CMS_NPS26012_lumi_2025:
+  class: custom
+  description: Preliminary 5 percent 2025 luminosity normalization, independent of the three earlier luminosity components.
+'CMS_NPS26012_scale_j_Total_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Total jet energy scale shift for the indicated era, shared across affected channels within that era and independent between eras in this likelihood.
+'CMS_NPS26012_eff_m_miniIso_syst_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Loose or medium muon mini-isolation scale factor systematic variation, shared within the indicated era and independent between eras in this likelihood.
+'CMS_NPS26012_eff_e_reco_(2024|2025)':
+  class: custom
+  description: Electron reconstruction scale factor variation for the indicated era, independent between 2024 and 2025.
+'CMS_NPS26012_eff_g_CSEV_(2024|2025)':
+  class: custom
+  description: Photon conversion-safe electron veto scale factor variation specific to the indicated era; the linked model removes the 2025 photon control process columns as prescribed.
+'CMS_NPS26012_eff_(e|m|g)_id_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Identification scale factor variation for the indicated electron, muon or photon selection and era.
+'CMS_NPS26012_trigger_(e|m|g|met)_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Efficiency scale factor for the specified trigger and era.
+'CMS_NPS26012_eff_(e_veto|m_loose)_5to10_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Efficiency scale factor for the indicated low-momentum lepton selection between 5 and 10 GeV in this era.
+'CMS_NPS26012_eff_(top|w)_(tp[123]|other)_pt[0-9]+to[0-9]+_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Top or W tagging efficiency variation for the indicated truth category, jet momentum interval and era.
+CMS_NPS26012_res_m_13p6TeV:
+  class: custom
+  description: Muon momentum resolution variation shared across all six eras.
+CMS_NPS26012_scale_met_unclustered_energy_13p6TeV:
+  class: custom
+  description: Unclustered energy shift in missing transverse momentum, shared across all six eras in this likelihood.
+CMS_NPS26012_top_pt_reweight:
+  class: custom
+  description: Inclusive ttbar top-pT correction varied between unit weight and twice the nominal weight minus one, shared across eras.
+CMS_NPS26012_cross_section_stop_13p6TeV:
+  class: custom
+  description: Stop pair-production cross section uncertainty in the input grid card, removed for the nominal-only signal likelihood.
+'CMS_NPS26012_RZstat_(highdm|lowdm)_Nb(1|2plus)_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Statistical uncertainty of the measured dilepton Z normalization in the indicated mass-difference regime, b-tag category and era.
+'CMS_NPS26012_zgammaNonclosure_(highdm|lowdm)_u[0-9]+to([0-9]+|Inf)_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Z to photon transfer nonclosure for the stated regime, recoil interval and era.
+'CMS_NPS26012_(ll|qcd)_norm_(highdm|lowdm)_Nb(1|2plus)_(bin[0-9]+|inclusive)':
+  class: custom
+  description: Free lost-lepton or multijet background normalization constrained by its control channel, shared across the connected era components.
+'CMS_NPS26012_sgamma_shape_(highdm|lowdm)_Nb(1|2plus)_bin[0-9]+':
+  class: custom
+  description: Photon control normalization for one b-tag and recoil bin, with the low-dM recoil coefficients held fixed where replaced by the GNN shape model.
+'CMS_NPS26012_sgamma_shape_(highdm|lowdm)_Nb(1|2plus)_bin[0-9]+__eraScale_[0-9]+':
+  class: custom
+  description: Derived era scale multiplying the common photon recoil normalization; this formula adds no independent fit parameter.
+'CMS_NPS26012_sgamma_shape_highdm_Nb(1|2plus)_bin[0-9]+__zShape_ZJet_Nb(1|2plus)_u[0-9]+(_part[0-9]+)?_(2022|2022EE|2023|2023BPix|2024|2025)':
+  class: custom
+  description: Derived high-dM invisible Z shape factor from the photon control recoil normalization at fixed era and b-tag yield.
+'CMS_NPS26012_gcr_lowdm_nb(1|2plus)_gnn_logshape_bin[1-4]':
+  class: custom
+  description: Free photon GNN log-weight relative to score bin zero, preserving the photon control yield within each era and b-tag group.
+'CMS_NPS26012_lowdm_(llcr|qcdcr|gcr)_nb(1|2plus)_gnn_logshape_bin[1-4]':
+  class: custom
+  description: Free log-weight for the indicated low-dM control channel, b-tag group and score bin relative to bin zero, shared across eras and propagated by the corresponding score link.

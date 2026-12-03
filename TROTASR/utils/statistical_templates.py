@@ -4,6 +4,7 @@ import math
 import re
 import sys
 import numpy as np
+from .statistics_model import combine_name
 from .paths import internal_path
 from .renderers.signal_theory import add_signal_xsec_lnN, profiled_theory, load_theory as _read_theory
 
@@ -263,10 +264,10 @@ def card_text(channels, data, cr_only=False, luminosity_uncertainties=None):
     if set(shape_names).intersection(extra_names):
         raise ValueError('mixed shape/lnN nuisance type')
     for name in shape_names:
-        lines.append(name + ' shape ' + ' '.join('1' if name in active_shapes[k] else '-' for k in columns))
+        lines.append(combine_name(name) + ' shape ' + ' '.join('1' if name in active_shapes[k] else '-' for k in columns))
     for name in extra_names:
         factors = {k: next((e for e in data[k]['extra_lnN'] if e[0] == name), None) for k in columns}
-        lines.append(name + ' lnN ' + ' '.join('{:.8g}/{:.8g}'.format(factors[k][1], factors[k][2]) if factors[k] else '-' for k in columns))
+        lines.append(combine_name(name) + ' lnN ' + ' '.join('{:.8g}/{:.8g}'.format(factors[k][1], factors[k][2]) if factors[k] else '-' for k in columns))
     if luminosity_uncertainties is None:
         years = {str(b['year']) for bins in channels.values() for b in bins}
         if not years <= {'2024', '2025'}:
@@ -316,7 +317,7 @@ def write_templates(output, channels, data):
                 put(process, record['nominal'], record['sumw2'])
                 for name, pair in record['variations'].items():
                     for direction, suffix in (('up','Up'), ('down','Down')):
-                        put(process + '_' + name + suffix, pair[direction], record['sumw2'])
+                        put(process + '_' + combine_name(name) + suffix, pair[direction], record['sumw2'])
             observed = [b['observation'] if b['region'] != 'SR' else sum(
                 r['nominal'][i] * r['initial'] for (cc,p), r in data.items() if cc == c and r['family'] != 'signal')
                 for i, b in enumerate(bins)]
@@ -347,7 +348,7 @@ def verify_templates(output, channels, data):
                     check(process, record['nominal'], record['sumw2'])
                     for name, pair in record['variations'].items():
                         for direction, suffix in (('up', 'Up'), ('down', 'Down')):
-                            check(process + '_' + name + suffix, pair[direction], record['sumw2'])
+                            check(process + '_' + combine_name(name) + suffix, pair[direction], record['sumw2'])
                 observed = [b['observation'] if b['region'] != 'SR' else sum(
                     r['nominal'][i] * r['initial'] for (cc, p), r in data.items() if cc == c and r['family'] != 'signal')
                     for i, b in enumerate(bins)]

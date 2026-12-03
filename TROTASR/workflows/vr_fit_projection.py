@@ -12,7 +12,7 @@ from TROTASR.utils.io import read_json
 from TROTASR.utils.era_merge import HIGHDM_Z_SHAPE, highdm_z_shape_formula, highdm_z_shape_group
 from TROTASR.utils.paths import EARLY_ERAS, ERAS, ROOT, internal_path
 from TROTASR.utils.sr_binning import NATIVE_EDGES
-from TROTASR.utils.statistics_model import build_rz_covariance, rate_parameter, rz_value
+from TROTASR.utils.statistics_model import build_rz_covariance, combine_name, rate_parameter, rz_value
 from TROTASR.utils.statistics_inputs import UT_BOUNDS, _extras
 from TROTASR.utils.vr_binning import HIGH_VR_DEFINITION, N_LOW_BINS, N_VR_BINS
 from TROTASR.utils.vr_prediction import N_CELL, N_NB, N_RECOIL
@@ -245,7 +245,8 @@ def _factor_evaluator(specs, photon, highdm_z_shape=None):
         if parameters is not last:
             last = parameters
             for nb, weights in photon.items():
-                theta = [parameters[name] for name in GNN_BY_GROUP[nb]]
+                theta = [parameters[combine_name(n) if combine_name(n) in parameters else n]
+                         for n in GNN_BY_GROUP[nb]]
                 for e, w in weights.items():
                     projections[e, nb] = photon_recoil_factors(w, theta)
             for e, groups in (highdm_z_shape or {}).items():
@@ -393,7 +394,7 @@ def _load_fit(run_root, needed, rate_names, gaussian_names, *, explicit_card=Non
             raise ValueError("Only the six CRs are allowed in the donor workspace")
         w.var("r").setVal(0.)
         groups = PHOTON_GROUPS if pub.get("model_revision") == TOP_PT_CRONLY_REVISION else ("Nb1",)
-        gnn = {name for nb in groups for name in GNN_BY_GROUP[nb]}
+        gnn = {combine_name(n) if w.var(combine_name(n)) else n for nb in groups for n in GNN_BY_GROUP[nb]}
         fixed_legacy = {name for nb in groups for name in RECOIL_BY_GROUP[nb]}
         needed = needed | gnn
         photon = {
@@ -498,6 +499,14 @@ def project(run_root, response):
         raise ValueError("Background template card is missing from the grid")
     highdm_z_shape = manifest.get(HIGHDM_Z_SHAPE)
     cols, rates, lnns, shapes = _card(card, highdm_z_shape)
+    card_shapes = set().union(*shapes.values())
+    for samples in response["era_samples"].values():
+        for record in samples.values():
+            variations = record["variations"]
+            record["variations"] = {
+                combine_name(n) if combine_name(n) in card_shapes else n: endpoints
+                for n, endpoints in variations.items()
+            }
     cr_spec = manifest["cr_only_card"]
     cr_card = internal_path(ROOT / cr_spec["card"])
     if cr_card.parent != grid / "datacards" or not cr_card.is_file():

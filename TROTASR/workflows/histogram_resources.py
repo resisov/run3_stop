@@ -77,6 +77,29 @@ class HistogramAdmission:
         return grants
 
 
+class LowDMNonJMEAdmission(HistogramAdmission):
+    """Physical-RSS reservations for the fixed-membership low-dM non-JME replay."""
+
+    @staticmethod
+    def peak_booking(peak):
+        # The 32 GiB host reserve remains independent of this per-file margin.
+        return max(1 << 30, peak + max(256 << 20, (peak + 7) // 8))
+
+    def reservation(self, key):
+        if key is None or key in self.failed:
+            return super().reservation(key)
+        n, peak = self.samples.get(key, (0, 0))
+        if not n:
+            # Same input type, file-size class and event-count class across eras.
+            # Do not extrapolate a small-file sample into a larger input class.
+            peak = max((rss for k, (count, rss) in self.samples.items()
+                        if count and k[1:] == key[1:] and k not in self.failed), default=0)
+        return self.peak_booking(peak) if peak else self.default
+
+    def retained_booking(self, key, handoff_peak):
+        return max(self.peak_booking(handoff_peak), self.reservation(key))
+
+
 class JMEPhysicalAdmission(HistogramAdmission):
     """Book physical memory from RSS, without an address limit or sample-count gate."""
     def reservation(self, key):

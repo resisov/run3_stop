@@ -439,6 +439,7 @@ def build_region_blocks(
     *,
     dy_mass_window: tuple[float, float] | None = (71.0, 111.0),
     year=2024,
+    lowdm_links=False,
 ) -> tuple[dict[str, RegionBlock], dict[str, int]]:
     n = len(arrays)
     veto_audit = update_veto_leptons(arrays, year=year)
@@ -579,6 +580,8 @@ def build_region_blocks(
     }
     cleaned: dict[str, dict[str, Any]] = {}
     for region, (obj_eta, obj_phi, recoil, recoil_phi) in region_objects.items():
+        if lowdm_links and region != 'GCR':
+            continue
         jet_clean = clean_by_delta_r(jet_eta, jet_phi, obj_eta, obj_phi, 0.2)
         jets = jet_kinematics(
             jet_pt,
@@ -613,6 +616,9 @@ def build_region_blocks(
         & photon["open_pre"]
     )
     blocks["GCR"] = RegionBlock(core=gcr_core, **block_fields(photon))
+    if lowdm_links:
+        audit["events"] = n
+        return blocks, audit
 
     electron = cleaned["DY2E"]
     dy2e_core = (

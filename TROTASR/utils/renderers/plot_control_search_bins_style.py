@@ -50,6 +50,13 @@ GROUP_COLORS = {
     "Others": "#6a625f",
 }
 
+RUN2_SR_COLORS = {
+    "Top": "#66ccff", "W -> lv": "#327bb2", "Z -> vv": "#ff9999",
+    "QCD Multijet": "#99ff33", "VV+VVV": "#ffff99",
+    "DY": "#b39acb", "Photon+jet": "#f2aa50",
+}
+RUN2_SR_SIGNAL_COLORS = {"mStop1000_mLSP1": "#ff0000", "mStop1200_mLSP1": "#006600"}
+
 SIGNAL_OVERLAYS = [
     {"key": "mStop1000_mLSP1", "label": '$m_{\\tilde{t}}=1000$ GeV, $m_{\\tilde{\\chi}^{0}_{1}}=1$ GeV', "color": "#ff0000"},
     {"key": "mStop1200_mLSP1", "label": '$m_{\\tilde{t}}=1200$ GeV, $m_{\\tilde{\\chi}^{0}_{1}}=1$ GeV', "color": "#00ff00"},
@@ -801,6 +808,10 @@ def draw_cronly_prefit_postfit(payload, outbase, luminosity_fb):
                 row = payload["channels"][region+"_"+mode+"_c1"]
                 current = payload.get("fit_source", {}).get("manifest") == "stats/run3/top_pt/grid/manifest.json"
                 count = 5 if current or mode == "lowdm" else 6
+                if "cr_bins_per_nb" in payload:
+                    count = payload["cr_bins_per_nb"][region+"_"+mode+"_c1"]
+                    if count != 5:
+                        raise ValueError("Expected five score-linked CR bins per Nb group")
                 if len(row["data"]) != count*2:
                     raise ValueError("Do not rebin the approved CR likelihood")
                 for nb, label in enumerate((r"$N_b=1$", r"$N_b\geq2$")):
@@ -849,6 +860,16 @@ def draw_cronly_prefit_postfit(payload, outbase, luminosity_fb):
         png=str(outbase.with_suffix(".png")),pdf=str(outbase.with_suffix(".pdf")))
 
 
+def control_ticks(ax, rax):
+    from matplotlib.ticker import LogFormatterMathtext, LogLocator, NullFormatter, NullLocator
+    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1,), numticks=100))
+    ax.yaxis.set_major_formatter(LogFormatterMathtext(base=10, labelOnlyBase=True))
+    ax.yaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10), numticks=100))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    for panel in (ax, rax):
+        panel.xaxis.set_minor_locator(NullLocator())
+
+
 def draw_flat_blocks(
     blocks: list[dict],
     outbase: Path,
@@ -861,6 +882,10 @@ def draw_flat_blocks(
     x_tick_rotation: float = 0.0,
     figure_axes=None,
     legend_ncol: int | None = None,
+    run2_colors: bool = False,
+    stack_palette: dict[str, str] | None = None,
+    annual_cr: bool = False,
+    highlight_range: tuple[float, float] | None = None,
 ) -> dict:
     import matplotlib
 
@@ -889,7 +914,8 @@ def draw_flat_blocks(
     for block in blocks:
         boundaries.append(boundaries[-1] + int(block["nbin"]))
         labels.append(block["label"])
-    groups = {group: np.zeros(nbin, dtype=float) for group in GROUP_ORDER}
+    group_order = list(stack_palette) if stack_palette else GROUP_ORDER
+    groups = {group: np.zeros(nbin, dtype=float) for group in group_order}
     bkg = np.zeros(nbin, dtype=float)
     unc = np.zeros(nbin, dtype=float)
     stat_unc = np.zeros(nbin, dtype=float)
@@ -903,6 +929,8 @@ def draw_flat_blocks(
             if spec["key"] not in seen_signal_keys:
                 signal_specs.append(spec)
                 seen_signal_keys.add(spec["key"])
+    if run2_colors:
+        signal_specs = [dict(spec, color=RUN2_SR_SIGNAL_COLORS.get(spec["key"], spec["color"])) for spec in signal_specs]
     signals = {spec["key"]: np.zeros(nbin, dtype=float) for spec in signal_specs}
     group_labels = {}
     for block in blocks:
@@ -919,7 +947,7 @@ def draw_flat_blocks(
     for block in blocks:
         n = int(block["nbin"])
         slc = slice(offset, offset + n)
-        for group in GROUP_ORDER:
+        for group in group_order:
             groups[group][slc] = block["groups"].get(group, np.zeros(n))
         bkg[slc] = block["background"]
         unc[slc] = block["background_unc"]
@@ -984,9 +1012,7 @@ def draw_flat_blocks(
         for block in blocks
     )
     unit_area_audit = None
-    uncertainty_label = uncertainty_label_override or (
-        "Stat. syst. unc" if reference_style else "MC stat+syst unc."
-    )
+    uncertainty_label = uncertainty_label_override or "MC stat+syst unc."
     raw_legend_yields = {
         group: float(np.sum(values)) for group, values in groups.items()
     }
@@ -1091,7 +1117,7 @@ def draw_flat_blocks(
 
         process_fractions = {}
         process_fraction_match = True
-        for group in GROUP_ORDER:
+        for group in group_order:
             raw_fraction = float(np.sum(raw_groups[group]) / mc_integral)
             normalized_fraction = float(np.sum(groups[group]))
             matched = bool(
@@ -1134,10 +1160,17 @@ def draw_flat_blocks(
 
     requested_width = max((float(block.get("figure_width", 0.0)) for block in blocks), default=0.0)
     figure_size = (12.0, 10.0) if reference_style else (max(12.0, nbin * 0.26, requested_width), 8.4)
+    if annual_cr:
+        figure_size = (10.0, 10.0)
     if figure_axes is None:
-        fig, (ax, rax) = plt.subplots(2, 1, figsize=figure_size, gridspec_kw={"height_ratios": [3.2, 1.05 if reference_style else 1.1], "hspace": 0.04}, sharex=True)
+        fig, (ax, rax) = plt.subplots(2, 1, figsize=figure_size, gridspec_kw={"height_ratios": [3.2, 1.05 if reference_style else 1.1], "hspace": .22 if stack_palette else .04}, sharex=True)
+        if stack_palette:
+            fig.subplots_adjust(left=.12, right=.98, top=.89, bottom=.28 if x_tick_rotation else .16)
     else:
         fig, ax, rax = figure_axes
+    if highlight_range is not None:
+        for panel in (ax, rax):
+            panel.axvspan(*highlight_range, color="#FFD166", alpha=.18, zorder=0)
     stack_inputs = []
     stack_weights = []
     stack_colors = []
@@ -1152,12 +1185,13 @@ def draw_flat_blocks(
             return f"{value:.1f}".rstrip("0").rstrip(".")
         return f"{value:.2g}"
 
-    for group in GROUP_ORDER:
+    palette = stack_palette or (RUN2_SR_COLORS if run2_colors else GROUP_COLORS)
+    for group in group_order:
         vals = groups[group]
         if np.any(vals > 0):
             stack_inputs.append(centers.copy())
             stack_weights.append(vals)
-            stack_colors.append(GROUP_COLORS.get(group, "0.7"))
+            stack_colors.append(palette.get(group, "0.7"))
             base_label = group_labels.get(
                 group,
                 GROUP_DISPLAY_LABELS.get(group, group) if reference_style else group,
@@ -1173,7 +1207,10 @@ def draw_flat_blocks(
     lower = np.maximum(bkg - unc, 1.0e-12)
     upper = np.maximum(bkg + unc, 1.0e-12)
     if np.any(bkg > 0):
-        ax.fill_between(edges, np.r_[lower, lower[-1]], np.r_[upper, upper[-1]], step="post", facecolor="0.82", edgecolor="0.15", hatch="////", linewidth=0.0, alpha=0.65, label=uncertainty_label)
+        ax.fill_between(edges, np.r_[lower, lower[-1]], np.r_[upper, upper[-1]], step="post",
+                        facecolor="none" if run2_colors else "0.82",
+                        edgecolor="#0000ff" if run2_colors else "0.15",
+                        hatch="////", linewidth=0.0, alpha=0.65, label=uncertainty_label)
     if reference_style and np.any(bkg > 0):
         ax.stairs(bkg, edges, color="black", linewidth=1.4, zorder=6)
     legend_signal_labels = {}
@@ -1281,7 +1318,9 @@ def draw_flat_blocks(
             elinewidth=1.4,
         )
         rel = np.divide(unc, bkg, out=np.zeros_like(unc), where=bkg > 0)
-        rax.fill_between(edges, np.r_[1.0 - rel, 1.0 - rel[-1]], np.r_[1.0 + rel, 1.0 + rel[-1]], step="post", facecolor="0.82", edgecolor="0.15", hatch="////", linewidth=0.0, alpha=0.65)
+        rax.fill_between(edges, np.r_[1.0 - rel, 1.0 - rel[-1]], np.r_[1.0 + rel, 1.0 + rel[-1]], step="post",
+                         facecolor="none" if stack_palette else "0.82", edgecolor="#0000ff" if stack_palette else "0.15",
+                         hatch="////", linewidth=0.0, alpha=0.65)
         rax.axhline(1.0, color="0.45", linewidth=1)
     for axis in (ax, rax):
         axis.set_xmargin(0)
@@ -1300,21 +1339,22 @@ def draw_flat_blocks(
         axis.tick_params(which="minor", direction="in", top=True, right=True, length=5)
         axis.minorticks_on()
     for start, end, label, block in zip(boundaries[:-1], boundaries[1:], labels, blocks):
-        center = 0.5 * (start + end) + 0.5 if physical_edges is None else 0.5 * (float(edges[0]) + float(edges[-1]))
         if block.get("label_box"):
             label_axis = ax if block.get("category_labels_on_main") else rax
+            label_x = edges[start] + (edges[end] - edges[start]) * block.get("category_label_x", 0.5)
             label_axis.text(
-                center,
+                label_x,
                 float(block.get("category_label_y", 0.5)),
                 label,
                 transform=label_axis.get_xaxis_transform(),
-                ha="center",
+                ha=block.get("label_ha", "center"),
                 va=str(block.get("label_va", "center")),
                 fontsize=float(block.get("label_fontsize", 15)),
+                linespacing=block.get("label_linespacing"),
                 bbox={
                     "boxstyle": f"round,pad={float(block.get('label_box_pad', 0.28))}",
                     "facecolor": "white",
-                    "edgecolor": "0.7",
+                    "edgecolor": block.get("label_box_edgecolor", "0.7"),
                     "alpha": 0.96,
                 },
                 zorder=20,
@@ -1401,11 +1441,14 @@ def draw_flat_blocks(
     if x_tick_rotation:
         for tick in rax.get_xticklabels():
             tick.set_rotation(x_tick_rotation)
-            tick.set_horizontalalignment('right')
+            tick.set_horizontalalignment('center' if (stack_palette or xlabel == 'Search bin') and abs(x_tick_rotation) == 90 else 'right')
+    if stack_palette:
+        control_ticks(ax, rax)
+        ax.tick_params(axis="y", which="major", labelsize=19)
     hep.cms.label(llabel="Work in progress", rlabel=rf"{shown_luminosity:.2f} fb$^{{-1}}$ (13.6 TeV)", ax=ax)
     if reference_style:
         handles, legend_labels = ax.get_legend_handles_labels()
-        desired_groups = [
+        desired_groups = reversed(group_order) if stack_palette else [
             "VV+VVV",
             "Top",
             "DY",
@@ -1415,12 +1458,8 @@ def draw_flat_blocks(
             "QCD Multijet",
             "Others",
         ]
-        desired = [uncertainty_label]
-        desired.extend(
-            legend_group_labels[group]
-            for group in desired_groups
-            if group in legend_group_labels
-        )
+        grouped_labels = [legend_group_labels[g] for g in desired_groups if g in legend_group_labels]
+        desired = grouped_labels + [uncertainty_label] if stack_palette else [uncertainty_label] + grouped_labels
         desired.extend(
             legend_signal_labels[spec["key"]]
             for spec in signal_specs
@@ -1429,10 +1468,24 @@ def draw_flat_blocks(
         desired.append(data_legend_label)
         ordered = [(handles[legend_labels.index(label)], label) for label in desired if label in legend_labels]
         if ordered:
-            legend_fontsize = 13 if len(ordered) > 10 else 15
-            ax.legend([item[0] for item in ordered], [item[1] for item in ordered], fontsize=legend_fontsize, ncol=legend_ncol or 3, frameon=False, columnspacing=1.2, handlelength=1.8, loc="upper center", bbox_to_anchor=(0.52, 0.995))
+            legend_fontsize = 13 if stack_palette or len(ordered) > 10 else 15
+            legend_options = dict(ncol=legend_ncol or 3, frameon=bool(stack_palette), framealpha=1., edgecolor="none",
+                      columnspacing=.65 if annual_cr else 1.2, handlelength=1.35 if annual_cr else 1.8,
+                      handletextpad=.4 if annual_cr else plt.rcParams["legend.handletextpad"],
+                      loc="upper right" if stack_palette else "upper center",
+                      bbox_to_anchor=(.997,.975) if stack_palette else (.52,.995),
+                      borderpad=.15 if stack_palette else plt.rcParams["legend.borderpad"],
+                      borderaxespad=.05 if stack_palette else plt.rcParams["legend.borderaxespad"])
+            legend_handles, legend_entries = zip(*ordered)
+            legend = ax.legend(legend_handles, legend_entries, fontsize=18 if annual_cr else legend_fontsize, **legend_options)
+            if annual_cr:
+                width = legend.get_window_extent(fig.canvas.get_renderer()).width
+                fontsize = min(18., 18. * .96 * ax.bbox.width / width)
+                legend = ax.legend(legend_handles, legend_entries, fontsize=fontsize, **legend_options)
+            if stack_palette:
+                legend.set_zorder(22)
     else:
-        ax.legend(fontsize=12, ncol=4, frameon=False, columnspacing=1.05, handlelength=2.0, loc="upper center", bbox_to_anchor=(0.5, 0.995))
+        ax.legend(fontsize=12, ncol=legend_ncol or 4, frameon=False, columnspacing=1.05, handlelength=2.0, loc="upper center", bbox_to_anchor=(0.5, 0.995))
     outbase.parent.mkdir(parents=True, exist_ok=True)
     save_kwargs = {} if reference_style else {"bbox_inches": "tight"}
     if figure_axes is None:

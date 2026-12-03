@@ -11,6 +11,36 @@ import numpy as np
 ANALYSIS_NUISANCE_PREFIX = "CMS_NPS26012"
 RZ_CATEGORIES = ("highdm_Nb1", "highdm_Nb2plus", "lowdm_Nb1", "lowdm_Nb2plus")
 
+def review_nuisance_names():
+    """One-to-one names for parameters in the published six-era likelihood."""
+    from .paths import EARLY_ERAS, ERAS
+    prefix = ANALYSIS_NUISANCE_PREFIX
+    names = {"lumi_13p6TeV_2025": f"{prefix}_lumi_2025"}
+    for era in ERAS:
+        names[f"CMS_scale_j_Total_{era}"] = f"{prefix}_scale_j_Total_{era}"
+        names[f"CMS_eff_m_iso_syst_{era}"] = f"{prefix}_eff_m_miniIso_syst_{era}"
+        for source in ("eff_e_reco", "eff_g_CSEV"):
+            # The CAT era-specific definitions currently cover 2022 and 2023.
+            group = "CMS" if era in EARLY_ERAS else prefix
+            names[f"CMS_{source}_13p6TeV_{era}"] = f"{group}_{source}_{era}"
+    for nb in ("nb1", "nb2plus"):
+        for i in range(1, 5):
+            old = f"gcr_lowdm_{nb}_gnn_logshape_bin{i}"
+            names[old] = f"{prefix}_{old}"
+            for region in ("llcr", "qcdcr", "gcr"):
+                old = f"ldlink_{region}_{nb}_logshape{i}"
+                names[old] = f"{prefix}_lowdm_{region}_{nb}_gnn_logshape_bin{i}"
+    return names
+
+
+_REVIEW_NAMES = review_nuisance_names()
+
+
+def combine_name(name):
+    """Name written into the public Combine interface for an input parameter."""
+    return _REVIEW_NAMES.get(name, name)
+
+
 def nps_nuisance_name(name: str, year: str) -> str:
     from .paths import analysis_era
     year = analysis_era(year)

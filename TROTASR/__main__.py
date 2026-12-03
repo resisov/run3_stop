@@ -8,6 +8,8 @@ import sys
 
 
 STAGES = {
+    "lowdm-links": ("lowdm_links", "Recount low-dM MC control links: nominal, then fixed-population systematics"),
+    "qcdcr-inclusive": ("qcdcr_inclusive", "Test the Nb-inclusive QCD control region without changing production cards"),
     "inference": ("tt_card_model", "Run the current six-era cards and their three statistical inference stages"),
     "dy-top-subtraction": ("tt_dy_subtraction", "Collect the inclusive ttbar change in the on/off-Z control measurement"),
     "compile": ("compile_definitions", "Serialize the current object IDs and corrections"),

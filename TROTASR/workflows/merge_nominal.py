@@ -471,11 +471,15 @@ def merge_fields(path, fields):
     return result
 
 
-def _require_full_merge_scope(fields):
+def _require_full_merge_scope(fields, *, fixed_lowdm=False):
     """A regional or sample-only replay is not a complete era background."""
     if (fields.get('highdm_llcr_only') or fields.get('dataset_replay') is not None
             or fields.get('dataset_primaries') is not None):
         raise ValueError('Do not publish regional or dataset-only replays as full era histograms')
+    fixed = bool(fields.get('fixed_lowdm_membership') or
+                 fields.get('event_population') == 'fixed_nominal_lowdm_control_links_v1')
+    if fixed != fixed_lowdm:
+        raise ValueError('Cannot mix fixed low-dM control-link histograms with full production')
 
 
 def merge(inventory, year, output):
@@ -487,7 +491,8 @@ def merge(inventory, year, output):
     inventory, output = internal_path(inventory), internal_path(output)
     require_current_llcr(inventory, output)
     document = read_json(inventory)
-    _require_full_merge_scope(document.get('histogram_options', {}))
+    fixed_lowdm = document.get('histogram_options', {}).get('fixed_lowdm_membership') is True
+    _require_full_merge_scope(document.get('histogram_options', {}), fixed_lowdm=fixed_lowdm)
     tasks = [t for t in document['tasks'] if analysis_era(t['year']) == year]
     if not tasks or len({t['input'] for t in tasks}) != len(tasks):
         raise ValueError('Missing or duplicate source files in the merge inventory')
@@ -503,7 +508,7 @@ def merge(inventory, year, output):
             require_current_llcr(record=saved)
             coverage = saved.get('coverage', {})
             contract = saved.get('contract', {})
-            _require_full_merge_scope(contract)
+            _require_full_merge_scope(contract, fixed_lowdm=fixed_lowdm)
             # Legacy coverage stores the set of input shards in this map.
             # Its directory prefixes can change when the same shards are moved.
             saved_shards = {Path(name).name for name in saved.get('merge_provenance', {}).get('sources', {})}
@@ -534,13 +539,15 @@ def merge(inventory, year, output):
         for task in tasks:
             payload = read_json(ROOT / task['output'])
             require_current_llcr(record=payload)
-            _require_full_merge_scope(payload['contract'])
+            _require_full_merge_scope(payload['contract'], fixed_lowdm=fixed_lowdm)
             if merged is None:
                 settings = histogram_settings({k: v for k, v in payload['contract'].items()
                                                if k != 'signal_normalization'})
                 mode = settings.get('shape_mode')
                 scope = {'cms_trota_jme': 'full_cms_trota_jme_production',
                          'stored_trota_nonjme': 'full_nonjme_systematic_production'}.get(mode, 'full_nominal_production')
+                if fixed_lowdm:
+                    scope = 'fixed_nominal_lowdm_control_links'
                 merged = {k: copy.deepcopy(payload[k]) for k in
                           ('schema', 'sr_data_blinded', 'bins_merged', 'highdm_sr_source_axes', 'mixed_sf', 'category_order')}
                 merged.update(status='complete', scope=scope, contract=settings,

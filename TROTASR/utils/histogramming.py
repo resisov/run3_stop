@@ -201,7 +201,7 @@ def split_endpoint(payload, endpoint):
 def region_scores(a, selections, model, batch_size=256, year=2024):
     """Evaluate each region once before splitting datasets and mass points."""
     result = {}
-    for region in REGIONS:
+    for region in selections:
         selected = np.asarray(selections[region]['low'], dtype=bool).copy()
         if region in ('DY2E', 'DY2M'):
             mass = np.asarray(a['mee' if region == 'DY2E' else 'mmm'], dtype=float)
@@ -422,7 +422,7 @@ def _common_preselection(metadata):
                                    ('dataset_id', 'is_data', 'is_signal', 'pass_base_common'), accept)
 
 
-def _all_region_input_gate(base, available, *, unchanged_stored, sr_only=False):
+def _all_region_input_gate(base, available, *, unchanged_stored, sr_only=False, lowdm_links=False):
     """A cheap necessary union for the hadronic, photon and (on/off-Z) DY routes.
 
     The calibrated endpoints can alter pT, veto membership, MET and acceptance,
@@ -432,7 +432,8 @@ def _all_region_input_gate(base, available, *, unchanged_stored, sr_only=False):
     leave that bound open; don't unpack a jagged collection just to count it.
     """
     available = set(available)
-    flavors = ('signal',) if sr_only else ('signal', 'photon', 'electron', 'muon')
+    flavors = ('signal',) if sr_only else (('signal', 'photon') if lowdm_links else
+                                           ('signal', 'photon', 'electron', 'muon'))
     trig = tuple('pass_' + flavor + '_trigger' for flavor in flavors)
     # Legacy layouts can lack a particular count branch; count names below
     # are uproot's scalar counters for the corresponding *raw* jagged arrays.
@@ -615,7 +616,7 @@ def build(input_path, year, output, modes=('highdm', 'lowdm'), variations=('nomi
           support_only=False, lhe_weights=False, normalization_path=None,
           use_trota_friend=None, nominal_calibrations_only=False, signal_sr_only=False,
           highdm_llcr_only=False, *, dataset_primaries=None, top_pt_prescription=None, nominal_pass_only=False,
-          force_recompute=False, expected_entries=None):
+          force_recompute=False, expected_entries=None, fixed_lowdm_membership=False):
     """Build or resume one file under an exclusive output lock."""
     import fcntl
     output = internal_path(output)
@@ -629,14 +630,15 @@ def build(input_path, year, output, modes=('highdm', 'lowdm'), variations=('nomi
                       candidate_budget, object_endpoint, object_endpoints, support_only, lhe_weights,
                       normalization_path, use_trota_friend, nominal_calibrations_only, signal_sr_only,
                       highdm_llcr_only, dataset_primaries=dataset_primaries, top_pt_prescription=top_pt_prescription,
-                      force_recompute=force_recompute, expected_entries=expected_entries, nominal_pass_only=nominal_pass_only)
+                      force_recompute=force_recompute, expected_entries=expected_entries, nominal_pass_only=nominal_pass_only,
+                      fixed_lowdm_membership=fixed_lowdm_membership)
 
 
 def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
            candidate_budget, object_endpoint, object_endpoints,
            support_only, lhe_weights, normalization_path, use_trota_friend, nominal_calibrations_only=False,
            signal_sr_only=False, highdm_llcr_only=False, *, dataset_primaries=None, top_pt_prescription=None,
-           force_recompute=False, expected_entries=None, nominal_pass_only=False):
+           force_recompute=False, expected_entries=None, nominal_pass_only=False, fixed_lowdm_membership=False):
     """Build an input's histograms without changing its requested physics view.
 
     An explicit friend request with no shape mode means corrected CMS nominal
@@ -645,6 +647,17 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
     """
     year = era_year(year)
     modes, variations = tuple(modes), tuple(variations)
+    fixed_nonjme = shape_mode == 'nominal_friend_nonjme'
+    if fixed_nonjme and not fixed_lowdm_membership:
+        raise ValueError('Friend-based non-JME endpoints require fixed low-dM membership')
+    if fixed_lowdm_membership:
+        if lhe_weights:
+            raise ValueError('Source NanoAOD LHE reads are forbidden in fixed low-dM replay')
+        if (modes != ('lowdm',) or nominal_pass_only or highdm_llcr_only or signal_sr_only
+                or shape_mode not in (None, 'cms_trota_jme', 'nominal_friend_nonjme')
+                or use_trota_friend is False):
+            raise ValueError('Fixed low-dM replay requires corrected nominal MC, lowdm only')
+        use_trota_friend = True
     if nominal_pass_only and (not dataset_primaries or shape_mode != 'cms_trota_jme'
             or use_trota_friend is not True or variations != ('all_weights',)
             or set(modes) != {'highdm', 'lowdm'} or nominal_calibrations_only or lhe_weights
@@ -701,28 +714,35 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
         raise ValueError('Inference support masking applies only to corrected-central/JME views')
     if object_endpoint is not None:
         from .corrections import NONJME_ENDPOINTS
-        if (shape_mode != 'stored_trota_nonjme' or variations != ('nominal',) or
+        if (shape_mode not in ('stored_trota_nonjme','nominal_friend_nonjme') or variations != ('nominal',) or
                 object_endpoint not in ('nominal', *NONJME_ENDPOINTS)):
             raise ValueError('Independent endpoint requires one known stored-TROTA nominal-weight variation')
     if object_endpoint is not None and object_endpoints is not None:
         raise ValueError('Choose either one endpoint or a file-local endpoint group')
-    if object_endpoints is not None and (shape_mode != 'stored_trota_nonjme' or variations != ('nominal',)):
+    if object_endpoints is not None and (shape_mode not in ('stored_trota_nonjme','nominal_friend_nonjme') or variations != ('nominal',)):
         raise ValueError('Grouped endpoints require stored-TROTA nominal weights')
     endpoints = None
-    if shape_mode == 'stored_trota_nonjme':
+    if shape_mode == 'stored_trota_nonjme' or fixed_nonjme:
         from .corrections import NONJME_ENDPOINTS
         endpoints = endpoint_tuple(object_endpoints if object_endpoints is not None else
             (object_endpoint,) if object_endpoint is not None else ('nominal', *NONJME_ENDPOINTS))
     output = internal_path(output)
+    metadata = validate_root(input_path, year)
+    embedded = (fixed_lowdm_membership
+                and metadata.get('population') == 'corrected_nominal_lowdm_sr_llcr_qcdcr_gcr_v1'
+                and metadata.get('region_bits') == ['SR','LLCR','QCDCR','GCR']
+                and metadata.get('no_external_nominal_friend') is True)
     friend_task = None
-    if shape_mode == 'cms_trota_jme' and use_trota_friend is not False:
+    if not embedded and (shape_mode == 'cms_trota_jme' or fixed_nonjme) and use_trota_friend is not False:
         from .trota_friend import find_friend_task, friend_production_complete
         if use_trota_friend or friend_production_complete():
             friend_task = find_friend_task(input_path, year)
         if use_trota_friend and friend_task is None:
             raise ValueError('Corrected nominal TROTA friends require an approved MC input in the friend inventory')
     fingerprint = dict(size=input_path.stat().st_size, mtime_ns=input_path.stat().st_mtime_ns)
-    metadata = validate_root(input_path, year)
+    if fixed_lowdm_membership and (not metadata['datasets'] or any(
+            m.get('is_data') or m.get('is_signal') for m in metadata['datasets'].values())):
+        raise ValueError('Fixed low-dM control-link replay requires background MC inputs')
     llcr_observed = False
     if highdm_llcr_only:
         labels = {int(k): dataset_label(metadata, int(k)) for k in metadata['datasets']}
@@ -737,7 +757,7 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                     if highdm_llcr_only and not llcr_observed else None)
     # Scan all rows; project only the SR/CR numerator. Registered Runs and
     # original generator member denominators are independent of this iterator.
-    regional_projection = bool(metadata.get('datasets')) and not highdm_llcr_only
+    regional_projection = bool(metadata.get('datasets')) and not highdm_llcr_only and not embedded
     if regional_projection:
         if signal_sr_only and any(not m.get('is_signal') or m.get('is_data') for m in metadata['datasets'].values()):
             raise ValueError('Only signal MC rows are allowed in the SR-only histogram scope')
@@ -768,6 +788,9 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
     configuration = read_json(configuration_path(year))
     normalization_path = internal_path(normalization_path) if normalization_path is not None else ROOT / 'estimations' / ('normalization_%s.json.gz' % year)
     normalization = read_json(normalization_path)
+    if embedded:
+        from .normalization import selected_background_norm
+        normalization = selected_background_norm(normalization,metadata)
     normalization, signal_basis = _signal_normalization_for_histogram(input_path, year, metadata, normalization)
     contract = dict(input=str(input_path), fingerprint=fingerprint, year=year,
                     central_object_corrections=('target_era_intermediate' if analysis_era(year) in EARLY_ERAS
@@ -778,6 +801,10 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
         contract.update(top_pt_contract)
     if nominal_pass_only:
         contract['event_population'] = 'corrected_nominal_pass_sr_cr_and_dy_control_v1'
+    if fixed_lowdm_membership:
+        from .systematic_views import LOWDM_LINK_REGIONS
+        contract.update(event_population='fixed_nominal_lowdm_control_links_v1', regions=list(LOWDM_LINK_REGIONS),
+                        inclusive_ttbar_central=top_pt.PRESCRIPTION)
     if highdm_llcr_only:
         contract.update(regions=['LLCR'], highdm_llcr_only=True)
     if signal_basis is not None:
@@ -802,7 +829,7 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
     if analysis_era(year) in EARLY_ERAS:
         contract['muon_selection'] = dict(loose_pt_gt=15., medium_pt_gt=15.)
     if shape_mode is not None:
-        if shape_mode not in ('cms_trota_jme', 'stored_trota_nonjme'):
+        if shape_mode not in ('cms_trota_jme', 'stored_trota_nonjme','nominal_friend_nonjme'):
             raise ValueError('Unknown shape implementation')
         contract['shape_mode'] = shape_mode
         if shape_mode == 'cms_trota_jme':
@@ -835,6 +862,10 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 physics_definitions_changed=False)
     if preselection is not None:
         contract.setdefault('execution', {})['input_preselection'] = preselection.name
+    if fixed_lowdm_membership:
+        contract.setdefault('execution', {}).update(inference_support='fixed_nominal_lowdm_control_links',
+            branch_selection='embedded_corrected_nominal' if embedded else 'corrected_nominal_friend',
+            physics_definitions_changed=True)
     if Path(output).exists():
         previous = read_json(output)
         require_current_llcr(record=previous)
@@ -886,9 +917,9 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
             payload['lhe_source_audit']['excluded_dataset_ids'] = sorted(excluded_datasets)
             if signal_lhe is not None:
                 payload['lhe_signal_denominators'] = lhe_reader.signal_denominators()
-        project_stored = regional_projection and shape_mode != 'cms_trota_jme'
+        project_stored = regional_projection and shape_mode != 'cms_trota_jme' and not fixed_nonjme
         resolved = (resolved_candidates(f, year) if shape_mode != 'cms_trota_jme'
-                    and not llcr_observed and not project_stored else None)
+                    and not fixed_nonjme and not llcr_observed and not project_stored else None)
         policy = topw_file_input_policy(f)
         reader = TopWEvents(f, policy)
         # Events is an already reduced intermediate ntuple, not NanoAOD. Only
@@ -910,7 +941,8 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 no_central_rebuild = (analysis_era(year) in EARLY_ERAS
                                       or all(m.get('is_data') for m in metadata['datasets'].values()))
                 preselection = _all_region_input_gate(preselection, f['Events'].keys(),
-                    unchanged_stored=unvaried and no_central_rebuild, sr_only=signal_sr_only)
+                    unchanged_stored=unvaried and no_central_rebuild, sr_only=signal_sr_only,
+                    lowdm_links=fixed_lowdm_membership)
                 contract['execution'].update(input_preselection=preselection.name,
                                             gate_columns=list(preselection.columns))
             attached = friend if friend_task is not None else None
@@ -925,7 +957,24 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                       if llcr_observed else reader.iterate(branches, step_size=chunk_size))
             source_chunks = corrected_central_chunks(chunks,
                 year, payload['audit']['central_object_corrections'])
-        if llcr_observed and shape_mode != 'cms_trota_jme':
+        if embedded:
+            from .reader import StoredResolvedProjection
+            index = StoredResolvedProjection(f['TROTA'],year)
+            source_chunks = ((block,index.for_events(block)) for block in source_chunks)
+        if fixed_lowdm_membership and not embedded and not lhe_weights:
+            from .systematic_views import nominal_pass_friend_chunks
+            source_chunks = nominal_pass_friend_chunks(source_chunks, year,
+                payload['audit'].setdefault('nominal_pass_selection', {}), lowdm_links=True)
+        sparse = None
+        if fixed_nonjme and variations == ('nominal',) and 'nominal' in endpoints and len(endpoints) > 1:
+            from .nonjme_replay import SparseReplay
+            views = sparse = SparseReplay(source_chunks, year, payload['audit'].setdefault('object_endpoints', {}),
+                                          endpoints)
+            payload['audit']['nonjme_reuse'] = 'exact_changed_rows_v1'
+        elif fixed_nonjme:
+            from .systematic_views import selected_nonjme_views
+            views = selected_nonjme_views(source_chunks,year,payload['audit'].setdefault('object_endpoints', {}),endpoints)
+        elif llcr_observed and shape_mode != 'cms_trota_jme':
             views = _llcr_observed_stored_views(f, source_chunks, year)
         elif project_stored:
             if shape_mode == 'stored_trota_nonjme':
@@ -943,9 +992,9 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 views = nonjme_event_views(source_chunks, year, resolved, payload['audit']['object_endpoints'], selected_endpoints)
         elif lhe_weights:
             from .systematic_views import weight_only_friend_views
-            if friend_task is None:
+            if friend_task is None and not embedded:
                 raise ValueError('Missing corrected nominal friend for background LHE')
-            if preselection is None:
+            if preselection is None and not embedded:
                 source_chunks = _friend_chunks(source_chunks, friend)
             views = weight_only_friend_views(source_chunks, year,
                 payload['audit'].setdefault('trota_inference', {}),
@@ -961,14 +1010,17 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 from .systematic_views import nominal_pass_friend_chunks
                 source_chunks = nominal_pass_friend_chunks(source_chunks, year,
                     payload['audit'].setdefault('nominal_pass_selection', {}))
-            models = None if friend_task is not None and nominal_only else load_models(year)
+            models = None if (friend_task is not None or embedded) and nominal_only else load_models(year)
             views = event_views(source_chunks, year, models, payload['audit']['trota_inference'],
-                                candidate_budget, support_only=support_only,
-                                nominal_only=nominal_only, friend_chunks=friend_task is not None,
-                                support_mask=preselection.inference_support if preselection is not None else None)
+                                candidate_budget, support_only=support_only and not fixed_lowdm_membership,
+                                nominal_only=nominal_only, friend_chunks=friend_task is not None or embedded,
+                                support_mask=preselection.inference_support if preselection is not None and not fixed_lowdm_membership else None)
         else:
             views = ((chunk, resolved, 'nominal') for chunk in source_chunks)
+        file_payload = payload
         for a, resolved, endpoint in views:
+            if sparse is not None:
+                payload = sparse.target(file_payload)
             n = len(a)
             if endpoint == 'nominal':
                 if not llcr_observed and preselection is None:
@@ -1001,7 +1053,20 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 selections, audit = select_highdm_llcr(a, resolved, topology_cache=topology_cache, year=year)
                 cached_scores = None
             else:
-                selections, audit = select(a, resolved, dy_mass_window=None, topology_cache=topology_cache, year=year)
+                selections, audit = select(a, resolved, dy_mass_window=None, topology_cache=topology_cache,
+                                           year=year, **({'lowdm_links': True} if fixed_lowdm_membership else {}))
+                if fixed_lowdm_membership:
+                    from .systematic_views import fixed_lowdm_masks
+                    if embedded and endpoint=='nominal':
+                        bits = sum(np.asarray(selections[r]['low'],dtype=np.uint8) << j
+                                   for j,r in enumerate(metadata['region_bits']))
+                        if np.any(bits==0) or not np.array_equal(bits,np.asarray(a['lowdm_nominal_regions'])):
+                            raise ValueError('Embedded low-dM regions differ from canonical nominal selection')
+                    selections, fixed_reference = fixed_lowdm_masks(a, selections,
+                        None if endpoint == 'nominal' else (sparse.reference() if sparse is not None else fixed_reference))
+                    if sparse is not None and endpoint == 'nominal':
+                        sparse.remember(fixed_reference)
+                    audit['filled_lowdm_rows'] = {r:int(s['low'].sum()) for r,s in selections.items()}
                 cached_scores = (region_scores(a, selections, model, year=year)
                                  if lhe_weights or shape_mode == 'stored_trota_nonjme' else None)
             if endpoint == 'nominal':
@@ -1051,6 +1116,12 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 dataset, process, is_data, is_signal = dataset_label(metadata, int(dataset_id))
                 if dataset == 'unknown':
                     raise ValueError('Unknown dataset ID')
+                active_prescription = top_pt_prescription
+                if fixed_lowdm_membership and top_pt.inclusive_ttbar(dataset):
+                    active_prescription = top_pt.PRESCRIPTION
+                if fixed_lowdm_membership:
+                    include_weight_variations, include_top_pt_variations = _weight_requests(
+                        endpoint, variations, active_prescription)
                 masks = {r: ((selections[r]['high'] | selections[r]['low'])[chosen] if r in selections
                              else np.zeros(int(chosen.sum()), dtype=bool)) for r in REGIONS}
                 weight_rows = None
@@ -1081,7 +1152,7 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                             _base_event_weights(cols, dataset, process, year, {r: m[ix] for r, m in masks.items()},
                                                 policy, include_variations=include_weight_variations,
                                                 include_top_pt_variations=include_top_pt_variations,
-                                                prescription=top_pt_prescription))
+                                                prescription=active_prescription))
                         if cache_nominal:
                             unchanged_weights[cache_key] = (base, copy.deepcopy(wa))
                 record = dict(dataset=dataset, process=process, audit=wa, topw={}, endpoint=endpoint)
@@ -1089,6 +1160,12 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                 sample = 'data' if is_data else (signal_mass_key(signal_topology(dataset), int(ms), int(ml)) if is_signal else process)
                 if sample in ('TTV', 'TTTT'):
                     sample = 'TT'
+                if (fixed_lowdm_membership and sample == 'TT' and not top_pt.inclusive_ttbar(dataset)
+                        and endpoint == 'nominal'):
+                    # TT also contains rare Top backgrounds. Keep them unshifted
+                    # in the *absolute* top-pT templates of this aggregate.
+                    if set(variations).intersection(('all_weights', *top_pt.ENDPOINTS)):
+                        base = dict(base, **{k:base['nominal'] for k in top_pt.ENDPOINTS})
                 for region in selections:
                     if is_data and (region == 'SR' or not data_process_allowed(process, region)):
                         continue
@@ -1120,7 +1197,7 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                     allowed = set(base) | set(tw)
                     names = _requested_weights(endpoint, variations, sample, allowed)
                     b = sel['block']
-                    nb = np.where(b.nb[chosen] == 1, 1, 2)
+                    nb = np.where(sel.get('fill_nb', b.nb)[chosen] == 1, 1, 2)
                     counts = sel['counts'][chosen]
                     high = sel['high_search'][chosen]
                     low = sel['low'][chosen]
@@ -1155,6 +1232,8 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                     migration = migration_store.setdefault(sample, {}).setdefault(region, {})
                     for regime, before, after in [('highdm_search', before_high, high),
                                                    ('lowdm', before_low, low)]:
+                        if fixed_lowdm_membership and regime != 'lowdm':
+                            continue
                         item = migration.setdefault(regime, {})
                         old_w = base['nominal'] * old_tw['nominal'] * norm
                         new_w = base['nominal'] * tw['nominal'] * norm
@@ -1246,6 +1325,13 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
                                 add(payload['histograms'], (*path, 'gnn_score'), score[mask], weights[mask], edges)
                                 add(payload['histograms'], (*path, 'recoil'), recoil[mask], weights[mask], RECOIL)
                                 add2d(payload['histograms'], (*path, 'gnn_recoil'), score[mask], recoil[mask], weights[mask], edges, RECOIL)
+                                if (fixed_lowdm_membership and v == 'nominal' and region == 'SR' and not is_data and not is_signal
+                                        and sample in ('ST','TT','WtoLNu','QCD','Zto2Nu')):
+                                    # One axis for the *same event score*, not an association of
+                                    # disjoint observed CR and SR events. Keep recoil for Z→νν.
+                                    joint_edges = np.union1d(edges, configuration['cr_binning']['score_edges'])
+                                    add2d(payload['histograms'], (*path, 'gnn_cr_sr_recoil'),
+                                          score[mask], recoil[mask], weights[mask], joint_edges, RECOIL)
                                 # Reduce the joint histogram first; derive both
                                 # marginals from it to preserve their exact sum.
                                 add_lhe(('lowdm', region, cat, sample, 'gnn_recoil'),
@@ -1253,6 +1339,9 @@ def _build(input_path, year, output, modes, variations, chunk_size, shape_mode,
             # Never export even raw SR event counts for data.
             if not highdm_llcr_only and np.any(np.asarray(a['is_data'], dtype=bool)):
                 audit['SR'] = {'blinded': True}
+            if sparse is not None:
+                sparse.commit(payload, file_payload)
+        payload = file_payload
     if input_path.stat().st_size != fingerprint['size']:
         raise ValueError('Input ROOT size changed during the read; output not committed')
     if payload['audit']['events_read'] != reader.num_entries:
